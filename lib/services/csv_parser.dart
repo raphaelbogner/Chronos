@@ -168,6 +168,44 @@ class TimetacCsvParser {
     return rows;
   }
 
+  /// Spalten aus den Einstellungen, die in der Kopfzeile fehlen. Für sie nimmt
+  /// [parseWithConfig] eine feste Position, die nicht stimmen muss.
+  static List<String> missingColumns(List<int> bytes, SettingsModel s) {
+    if (!s.csvHasHeader) return const [];
+    return [
+      for (final name in [
+        s.csvColDescription,
+        s.csvColDate,
+        s.csvColStart,
+        s.csvColEnd,
+        s.csvColDuration,
+        s.csvColPauseTotal,
+        s.csvColPauseRanges,
+        s.csvColAbsenceTotal,
+        s.csvColSick,
+        s.csvColHoliday,
+        s.csvColVacation,
+        s.csvColTimeCompensation,
+      ])
+        if (!_hasColumn(bytes, name, s)) name.trim(),
+    ];
+  }
+
+  /// Ist das ein Timetac-Export? Maßgeblich sind Datum, Beginn und Ende.
+  static bool isTimetacExport(List<int> bytes, SettingsModel s) => s.csvHasHeader
+      ? [s.csvColDate, s.csvColStart, s.csvColEnd].every((name) => _hasColumn(bytes, name, s))
+      : parseWithConfig(bytes, s).any((r) => r.start != null && r.end != null);
+
+  static bool _hasColumn(List<int> bytes, String name, SettingsModel s) {
+    final header = _splitCsvLine(
+      const LineSplitter().convert(utf8.decode(bytes, allowMalformed: true)).firstOrNull ?? '',
+      s.csvDelimiter.isNotEmpty ? s.csvDelimiter : ';',
+    );
+    final index = int.tryParse(name.trim());
+    if (index != null) return _validIndex(index, header.length);
+    return name.trim().isEmpty || header.any((h) => _norm(h) == _norm(name));
+  }
+
   // ---------- Helpers ----------
   static List<String> _splitCsvLine(String line, String delimiter) {
     final out = <String>[];

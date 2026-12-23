@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'logic/date_utils.dart';
 import 'logic/duplicate_check.dart';
+import 'logic/ticket_parser.dart';
 import 'logic/worklog_builder.dart';
 import 'models/models.dart';
 import 'services/csv_parser.dart';
@@ -22,7 +23,10 @@ import 'services/jira_api.dart';
 import 'services/jira_worklog_api.dart';
 import 'services/delete_mode_service.dart';
 import 'services/jira_adjustment_service.dart';
+import 'services/outlook_calendar.dart';
 import 'services/time_comparison_service.dart';
+import 'services/timetac_downloads.dart';
+import 'services/token_protection.dart';
 import 'ui/delete_mode_screen.dart';
 import 'ui/preview_utils.dart';
 import 'widgets/preview_table.dart';
@@ -113,6 +117,22 @@ class AppState extends ChangeNotifier {
   
   String? jiraAccountId;
 
+  /// Kürzel der Jira-Projekte, um echte Tickets zu erkennen. `null`, solange sie
+  /// nicht geladen werden konnten.
+  Set<String>? jiraProjectKeys;
+
+  Future<void> loadJiraProjectKeys() async {
+    try {
+      jiraProjectKeys = await JiraApi(
+        baseUrl: settings.jiraBaseUrl,
+        email: settings.jiraEmail,
+        apiToken: settings.jiraApiToken,
+      ).fetchProjectKeys();
+    } catch (_) {
+      jiraProjectKeys = null; // dann gilt wie bisher alles, was wie ein Ticket aussieht
+    }
+  }
+
   // ---- Theme ----
   ThemeMode themeMode = ThemeMode.light;
   bool get isDark => themeMode == ThemeMode.dark;
@@ -127,7 +147,9 @@ class AppState extends ChangeNotifier {
     final jsonStr = p.getString('settings');
     if (jsonStr != null) {
       try {
-        settings = SettingsModel.fromJson(jsonDecode(jsonStr) as Map<String, dynamic>);
+        final stored = jsonDecode(jsonStr) as Map<String, dynamic>;
+        settings = SettingsModel.fromJson(unprotectTokens(stored));
+        if (hasUnprotectedTokens(stored)) await _writeSettings(p); // ältere Version: nachträglich verschlüsseln
       } catch (_) {}
     }
     _normalizeUrlsInSettings();
@@ -236,10 +258,13 @@ class AppState extends ChangeNotifier {
     _normalizeUrlsInSettings();
     setNonMeetingHints(settings.nonMeetingHintsList);
     final p = await SharedPreferences.getInstance();
-    await p.setString('settings', jsonEncode(settings.toJson()));
+    await _writeSettings(p);
     await _saveThemePref();
     notifyListeners();
   }
+
+  Future<void> _writeSettings(SharedPreferences p) =>
+      p.setString('settings', jsonEncode(protectTokens(settings.toJson())));
 
   Future<void> _saveThemePref() async {
     final p = await SharedPreferences.getInstance();
@@ -491,13 +516,9 @@ class AppState extends ChangeNotifier {
 
   /// Gibt für einen Meeting-Titel das passende Jira-Ticket zurück.
   String resolveMeetingIssueKeyForTitle(String title) {
-    // 1. Check if title starts with a ticket
-    // Patterns: "PROJ-123: ...", "[PROJ-123] ...", "PROJ-123 ..."
-    final reStart = RegExp(r'^\[?([A-Za-z][A-Za-z0-9]+-\d+)\]?[:\s]?', caseSensitive: false);
-    final m = reStart.firstMatch(title.trim());
-    if (m != null) {
-      return m.group(1)!.toUpperCase();
-    }
+    // Ein Ticket am Titelanfang hat Vorrang: "PROJ-123: ...", "[PROJ-123] ..."
+    final ticket = ticketFromMeetingTitle(title, projectKeys: jiraProjectKeys);
+    if (ticket != null) return ticket;
 
     final rules = settings.meetingRules;
     if (rules.isEmpty) return settings.meetingIssueKey;
@@ -591,18 +612,6 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
-  String? _leadingTicket(String msg) {
-    if (msg.isEmpty) return null;
-    if (msg.toLowerCase().startsWith('merge')) return null;
-    final line = msg.split('\n').first.trimLeft();
-    final cleaned = line.replaceFirst(RegExp(r'^[^\w\[]+'), '');
-    final reStart = RegExp(r'^\[?([A-Za-z][A-Za-z0-9]+-\d+)\]?:?', caseSensitive: false);
-    final m = reStart.firstMatch(cleaned);
-    if (m != null) return m.group(1)!.toUpperCase();
-    final m2 = RegExp(r'([A-Za-z][A-Za-z0-9]+-\d+)', caseSensitive: false).firstMatch(line);
-    return m2?.group(1)?.toUpperCase();
-  }
-
   String _firstLine(String s) => s.split('\n').first.trim();
 
   Set<String> _emailsFromSettings(SettingsModel s) {
@@ -623,7 +632,7 @@ class _HomePageState extends State<HomePage> {
   List<_CT> _sortedCommitsWithTickets(List<GitlabCommit> commits) {
     final out = <_CT>[];
     for (final c in commits) {
-      final t = _leadingTicket(c.message);
+      final t = ticketFromCommit(c.message, projectKeys: context.read<AppState>().jiraProjectKeys);
       if (t == null) continue;
       out.add(_CT(c.createdAt, t, c.projectId, _firstLine(c.message)));
     }
@@ -1681,6 +1690,110 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Future<void> _loadLatestTimetacCsv() async {
+    File? file;
+    try {
+      final downloads = downloadsDirectory();
+      if (downloads != null) file = await findLatestTimetacCsv(downloads, context.read<AppState>().settings);
+    } on FileSystemException catch (e) {
+      _log += 'FEHLER Download-Ordner: $e\n';
+    }
+    if (!mounted) return;
+    if (file == null) {
+      await _showInfoDialog(
+        'Kein Timetac-Export gefunden',
+        'Im Download-Ordner liegt keine CSV-Datei mit den eingestellten Timetac-Spalten.\n\n'
+            'Exportiere sie zuerst in Timetac oder wähle die Datei über „Timetac CSV laden" aus.',
+      );
+      return;
+    }
+    await _loadTimetacCsv(file);
+  }
+
+  Future<void> _loadTimetacCsv(File file) async {
+    final state = context.read<AppState>();
+    final messenger = ScaffoldMessenger.of(context);
+    final List<String> missing;
+    try {
+      final bytes = await file.readAsBytes();
+      final modified = await file.lastModified();
+      final parsed = TimetacCsvParser.parseWithConfig(bytes, state.settings);
+      missing = TimetacCsvParser.missingColumns(bytes, state.settings);
+      if (!mounted) return;
+
+      final name = file.uri.pathSegments.last;
+      final days = parsed.map((r) => r.date).toSet().toList()..sort();
+      final fmt = DateFormat('dd.MM.yyyy');
+      final period = days.isEmpty ? 'keine Tage' : '${fmt.format(days.first)} – ${fmt.format(days.last)}';
+      setState(() {
+        state.timetac = parsed;
+        _drafts = [];
+        _log = 'CSV geladen: $name vom ${DateFormat('dd.MM.yyyy HH:mm').format(modified)}, '
+            '${parsed.length} Zeilen, $period (${days.length} Tage)\n';
+      });
+      messenger.showSnackBar(SnackBar(content: Text('$name geladen: $period')));
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(const SnackBar(content: Text('CSV-Import fehlgeschlagen')));
+      setState(() => _log += 'FEHLER CSV-Import: $e\n');
+      return;
+    }
+
+    if (missing.isNotEmpty) {
+      setState(() => _log += 'WARNUNG: Spalten nicht gefunden: ${missing.join(', ')}\n');
+      await _showErrorDialog(
+        'Spalten nicht gefunden',
+        'Diese Spalten aus den Einstellungen fehlen in der CSV-Datei: ${missing.join(', ')}\n\n'
+            'Chronos nimmt dafür eine feste Position, die falsch sein kann. '
+            'Bitte prüfe die Vorschau und die Spaltennamen unter Einstellungen → Timetac.',
+      );
+    }
+  }
+
+  /// Lädt Termine über [read] und übernimmt sie. `null` = vom Benutzer abgebrochen.
+  Future<void> _loadCalendar(Future<List<IcsEvent>?> Function() read) async {
+    final state = context.read<AppState>();
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _busy = true);
+    try {
+      final events = await read();
+      if (events == null || !mounted) return;
+      clearIcsDayCache();
+      clearIcsRangeCache();
+      setState(() {
+        state.icsEvents = events;
+        _drafts = [];
+        _log += 'Kalender geladen: ${events.length} Termine\n';
+      });
+      messenger.showSnackBar(SnackBar(content: Text('Kalender geladen: ${events.length} Termine')));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _log += 'FEHLER Kalender: $e\n');
+      await _showErrorDialog('Kalender konnte nicht geladen werden', '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// Zeitraum der geladenen CSV, sonst Anfang des Vormonats bis heute.
+  Future<List<IcsEvent>> _readFromOutlook() {
+    final days = context.read<AppState>().timetac.map((r) => r.date).toList()..sort();
+    final now = DateTime.now();
+    final from = days.isEmpty ? DateTime(now.year, now.month - 1) : days.first;
+    final to = days.isEmpty ? now : days.last;
+    final fmt = DateFormat('dd.MM.yyyy');
+    _log += 'Lese Outlook-Kalender ${fmt.format(from)} – ${fmt.format(to)}…\n';
+    return readOutlookCalendar(from, to);
+  }
+
+  Future<List<IcsEvent>?> _readFromIcsFile() async {
+    final selfEmail = context.read<AppState>().settings.jiraEmail;
+    final res = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['ics']);
+    final path = res?.files.single.path;
+    if (path == null) return null;
+    return parseIcs(await File(path).readAsString(), selfEmail: selfEmail).events;
+  }
+
   Widget _buildImportButtons(BuildContext context) {
     final state = context.watch<AppState>();
     String fmt(Duration d) => formatDuration(d);
@@ -1697,40 +1810,29 @@ class _HomePageState extends State<HomePage> {
             FilledButton.icon(
               onPressed: () async {
                 setState(() => _busy = true);
-                final res = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['csv']);
-                if (res != null && res.files.single.path != null) {
-                  setState(() => _busy = true);
-                  try {
-                    final bytes = await File(res.files.single.path!).readAsBytes();
-                    if (!context.mounted) return;
-                    final s = context.read<AppState>().settings;
-                    final parsed = TimetacCsvParser.parseWithConfig(bytes, s);
-                    setState(() {
-                      context.read<AppState>().timetac = parsed;
-                      _drafts = [];
-                      _log = 'CSV geladen: ${parsed.length} Zeilen\n';
-                      final days = parsed.map((r) => r.date).toSet().toList()..sort();
-                      if (days.isNotEmpty) {
-                        _log += 'CSV-Tage: ${days.first} … ${days.last} (${days.length} Tage)\n';
-                      }
-                    });
-                    if (!context.mounted) return;
-                    ScaffoldMessenger.of(context)
-                        .showSnackBar(SnackBar(content: Text('CSV geladen: ${parsed.length} Zeilen')));
-                  } catch (e) {
-                    if (!context.mounted) return;
-                    ScaffoldMessenger.of(context)
-                        .showSnackBar(const SnackBar(content: Text('CSV-Import fehlgeschlagen')));
-                    setState(() => _log += 'FEHLER CSV-Import: $e\n');
-                  } finally {
-                    if (mounted) setState(() => _busy = false);
-                  }
-                } else {
-                  setState(() => _busy = false);
+                try {
+                  final res = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['csv']);
+                  final path = res?.files.single.path;
+                  if (path != null) await _loadTimetacCsv(File(path));
+                } finally {
+                  if (mounted) setState(() => _busy = false);
                 }
               },
               icon: const Icon(Icons.table_chart),
               label: const Text('Timetac CSV laden'),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: () async {
+                setState(() => _busy = true);
+                try {
+                  await _loadLatestTimetacCsv();
+                } finally {
+                  if (mounted) setState(() => _busy = false);
+                }
+              },
+              icon: const Icon(Icons.download_done),
+              label: const Text('Neueste aus Downloads'),
             ),
             const SizedBox(width: 8),
             IconButton(
@@ -1754,39 +1856,17 @@ class _HomePageState extends State<HomePage> {
           ]),
           const SizedBox(height: 8),
           Row(children: [
-            FilledButton.icon(
-              onPressed: () async {
-                setState(() => _busy = true);
-                final res = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['ics']);
-                if (res != null && res.files.single.path != null) {
-                  try {
-                    final content = await File(res.files.single.path!).readAsString();
-                    if (!context.mounted) return;
-                    final userMail = context.read<AppState>().settings.jiraEmail;
-                    final parsed = parseIcs(content, selfEmail: userMail);
-                    clearIcsDayCache();
-                    clearIcsRangeCache();
-                    setState(() {
-                      context.read<AppState>().icsEvents = parsed.events;
-                      _drafts = [];
-                      _log += 'ICS geladen: ${parsed.events.length} Events\n';
-                    });
-                    if (!context.mounted) return;
-                    ScaffoldMessenger.of(context)
-                        .showSnackBar(SnackBar(content: Text('ICS geladen: ${parsed.events.length} Events')));
-                  } catch (e) {
-                    if (!context.mounted) return;
-                    ScaffoldMessenger.of(context)
-                        .showSnackBar(const SnackBar(content: Text('ICS-Import fehlgeschlagen')));
-                    setState(() => _log += 'FEHLER ICS-Import: $e\n');
-                  } finally {
-                    if (mounted) setState(() => _busy = false);
-                  }
-                } else {
-                  setState(() => _busy = false);
-                }
-              },
-              icon: const Icon(Icons.event),
+            if (Platform.isWindows) ...[
+              FilledButton.icon(
+                onPressed: () => _loadCalendar(_readFromOutlook),
+                icon: const Icon(Icons.event),
+                label: const Text('Aus Outlook laden'),
+              ),
+              const SizedBox(width: 8),
+            ],
+            OutlinedButton.icon(
+              onPressed: () => _loadCalendar(_readFromIcsFile),
+              icon: const Icon(Icons.upload_file),
               label: const Text('Outlook .ics laden'),
             ),
             const SizedBox(width: 8),
@@ -1795,7 +1875,10 @@ class _HomePageState extends State<HomePage> {
               icon: const Icon(Icons.info_outline),
               onPressed: () {
                 _showInfoDialog(
-                  'Outlook ICS-Datei bekommen - Anleitung',
+                  'Kalender laden',
+                  '„Aus Outlook laden" liest den Kalender direkt aus dem klassischen Outlook. Es muss installiert sein, '
+                      'aber nicht geöffnet. Lade zuerst die Timetac-CSV, dann passt der Zeitraum.\n\n'
+                      'Alternativ über eine ICS-Datei:\n'
                   'Schritt 1: Outlook (Classic) öffnen (WICHTIG! Es muss wirklich Outlook Classic sein.)\n'
                       'Schritt 2: Links auf den Kalendar-Tab wechseln.\n'
                       'Schritt 3: Oben auf den Reiter "Datei" klicken.\n'
@@ -2269,7 +2352,7 @@ class _HomePageState extends State<HomePage> {
             ]),
             if (!state.hasCsv || !state.hasIcs)
               const Text(
-                'CSV und ICS laden, um „Berechnen" zu aktivieren.',
+                'CSV und Kalender laden, um „Berechnen" zu aktivieren.',
                 style: TextStyle(fontSize: 12, color: Colors.grey),
               ),
             if (!canCompare && state.hasCsv)
@@ -2479,7 +2562,8 @@ class _HomePageState extends State<HomePage> {
                                   // Update all controllers
                                   baseCtl.text = imported.jiraBaseUrl;
                                   mailCtl.text = imported.jiraEmail;
-                                  jiraTokCtl.text = imported.jiraApiToken;
+                                  // Exporte enthalten keine Tokens, vorhandene also behalten
+                                  if (imported.jiraApiToken.isNotEmpty) jiraTokCtl.text = imported.jiraApiToken;
                                   meetingCtl.text = imported.meetingIssueKey;
                                   fallbackCtl.text = imported.fallbackIssueKey;
                                   delimCtl.text = imported.csvDelimiter;
@@ -2497,7 +2581,7 @@ class _HomePageState extends State<HomePage> {
                                   utCtl.text = imported.csvColVacation;
                                   zaCtl.text = imported.csvColTimeCompensation;
                                   glBaseCtl.text = imported.gitlabBaseUrl;
-                                  glTokCtl.text = imported.gitlabToken;
+                                  if (imported.gitlabToken.isNotEmpty) glTokCtl.text = imported.gitlabToken;
                                   glProjCtl.text = imported.gitlabProjectIds;
                                   glMailCtl.text = imported.gitlabAuthorEmail;
                                   noGitlab = imported.noGitlabAccount;
@@ -2549,11 +2633,10 @@ class _HomePageState extends State<HomePage> {
                             IconButton(
                               tooltip: 'Alle Einstellungen exportieren (JSON)',
                               onPressed: () async {
-                                // Build current settings from controllers
+                                // Build current settings from controllers (ohne Tokens)
                                 final exportSettings = SettingsModel(
                                   jiraBaseUrl: baseCtl.text.trim(),
                                   jiraEmail: mailCtl.text.trim(),
-                                  jiraApiToken: jiraTokCtl.text.trim(),
                                   meetingIssueKey: meetingCtl.text.trim(),
                                   fallbackIssueKey: fallbackCtl.text.trim(),
                                   csvDelimiter: delimCtl.text.trim(),
@@ -2571,7 +2654,6 @@ class _HomePageState extends State<HomePage> {
                                   csvColVacation: utCtl.text.trim(),
                                   csvColTimeCompensation: zaCtl.text.trim(),
                                   gitlabBaseUrl: glBaseCtl.text.trim(),
-                                  gitlabToken: glTokCtl.text.trim(),
                                   gitlabProjectIds: glProjCtl.text.trim(),
                                   gitlabAuthorEmail: glMailCtl.text.trim(),
                                   noGitlabAccount: noGitlab,
@@ -2615,7 +2697,7 @@ class _HomePageState extends State<HomePage> {
                                   await File(savePath).writeAsString(jsonStr);
                                   if (ctx.mounted) {
                                     ScaffoldMessenger.of(ctx).showSnackBar(
-                                      const SnackBar(content: Text('Einstellungen erfolgreich exportiert')),
+                                      const SnackBar(content: Text('Einstellungen exportiert (ohne Tokens)')),
                                     );
                                   }
                                 } catch (e) {
@@ -3803,6 +3885,7 @@ class _HomePageState extends State<HomePage> {
 
     try {
       clearIcsDayCache(); // defensiv
+      await state.loadJiraProjectKeys();
 
       // CSV-Tage ermitteln
       final csvDaysSet = state.timetac.map((t) => DateTime(t.date.year, t.date.month, t.date.day)).toSet();
@@ -3941,6 +4024,12 @@ class _HomePageState extends State<HomePage> {
 
           // Zusätzlicher Schutz: offensichtliche Absagen/Ablehnungen raus
           final events = eventsRaw.where((e) => !e.isLikelyCancelledOrDeclined).toList();
+
+          final calendar = buildDayCalendarCached(allEvents: state.icsEvents, day: day);
+          calendar.skippedByKeyword.forEach((title, keyword) {
+            _log += '  (Info) ${DateFormat('dd.MM.').format(day)}: „$title" zählt nicht als Meeting '
+                '(Keyword „$keyword").\n';
+          });
 
           // Optionales Logging – hilft beim Debuggen
           final skipped = eventsRaw.length - events.length;

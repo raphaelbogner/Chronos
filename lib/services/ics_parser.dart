@@ -439,9 +439,12 @@ IcsParseResult parseIcs(String content, {String selfEmail = ''}) {
 // =======================================================
 
 class DayCalendar {
-  DayCalendar({required this.meetings, required this.dayOff});
+  DayCalendar({required this.meetings, required this.dayOff, this.skippedByKeyword = const {}});
   final List<IcsEvent> meetings;
   final bool dayOff;
+
+  /// Titel, die nur wegen eines Non-Meeting-Keywords nicht zählen → Keyword
+  final Map<String, String> skippedByKeyword;
 }
 
 class _IcsDayCache {
@@ -503,6 +506,8 @@ class _IcsDayCache {
 
     final hasDayOff = candidates.any(_isAllDayDayOff);
 
+    final skippedByKeyword = <String, String>{};
+
     final meetings = candidates.where((e) {
       // Alles was sehr wahrscheinlich storniert / abgelehnt ist, fliegt raus
       if (e.isLikelyCancelledOrDeclined) return false;
@@ -526,7 +531,12 @@ class _IcsDayCache {
       if (e.attendeeCount == 0 && !isExceptionInstance) return false;
 
       final title = e.summary.trim().toLowerCase();
-      if (title.isEmpty || _nonMeetingHints.any((k) => title.contains(k))) return false;
+      if (title.isEmpty) return false;
+      final keyword = _nonMeetingHints.where(title.contains).firstOrNull;
+      if (keyword != null) {
+        skippedByKeyword[e.summary.trim()] = keyword;
+        return false;
+      }
 
       final s = e.start.isBefore(from) ? from : e.start;
       final ed = e.end.isAfter(to) ? to : e.end;
@@ -583,7 +593,7 @@ class _IcsDayCache {
       }
     }
 
-    final dc = DayCalendar(meetings: merged, dayOff: hasDayOff);
+    final dc = DayCalendar(meetings: merged, dayOff: hasDayOff, skippedByKeyword: skippedByKeyword);
     _cache[key] = dc;
     return dc;
   }

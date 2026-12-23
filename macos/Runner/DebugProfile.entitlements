@@ -18,6 +18,10 @@
   <key>com.apple.security.cs.allow-jit</key>
   <true/>
 
+  <!-- Timetac-CSV aus dem Download-Ordner übernehmen -->
+  <key>com.apple.security.files.downloads.read-only</key>
+  <true/>
+
   <!-- Benutzergewählte Dateien lesen (für FilePicker) -->
   <key>com.apple.security.files.user-selected.read-only</key>
   <true/>

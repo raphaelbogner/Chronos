@@ -106,7 +106,7 @@ flutter run -d windows   # oder macos / linux
 ## Quick Start
 
 1. **CSV laden** → „Timetac CSV laden"  
-2. **ICS laden** → „Outlook .ics laden"  
+2. **Kalender laden** → „Aus Outlook laden" (oder „Outlook .ics laden")  
 3. **Zeitraum wählen**  
 4. In **Einstellungen** Meeting- & Fallback-Ticket setzen und speichern  
 5. **Berechnen** → Vorschau prüfen  
@@ -125,9 +125,13 @@ flutter run -d windows   # oder macos / linux
 4. Klicke auf **„Aktualisieren"**  
 5. Klicke rechts auf **„Exportieren als CSV-Datei"**  
 6. Im Dialog auf **„Herunterladen"** klicken  
-7. CSV-Datei in der App importieren
+7. In der App auf **„Neueste aus Downloads"** klicken (oder die Datei über „Timetac CSV laden" wählen)
 
-### Outlook ICS-Datei bekommen (Outlook Classic)
+### Outlook-Kalender laden
+
+Unter Windows genügt **„Aus Outlook laden"**. Chronos liest dann die Termine im Zeitraum der geladenen CSV direkt aus dem klassischen Outlook. Es muss installiert, aber nicht geöffnet sein.
+
+### Alternative: Outlook ICS-Datei bekommen (Outlook Classic)
 
 **Wichtig: Outlook Classic verwenden.**
 
@@ -187,7 +191,8 @@ flutter run -d windows   # oder macos / linux
 
 - CSV/ICS/Commits/Summaries bleiben **lokal**
 - Für Jira-Buchung werden nur notwendige Felder übertragen
-- GitLab/Jira-Tokens liegen lokal (SharedPreferences)
+- GitLab/Jira-Tokens liegen lokal; unter Windows verschlüsselt für das angemeldete Benutzerkonto
+- Der Einstellungs-Export enthält keine Tokens
 
 ---
 

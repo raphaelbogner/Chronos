@@ -130,6 +130,32 @@ class JiraApi {
     return keys;
   }
 
+  /// Die Kürzel aller sichtbaren Jira-Projekte (z.B. `ABC`), in Großbuchstaben.
+  Future<Set<String>> fetchProjectKeys() async {
+    final keys = <String>{};
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      while (true) {
+        final uri = Uri.parse('$_base/rest/api/3/project/search')
+            .replace(queryParameters: {'startAt': '${keys.length}', 'maxResults': '50'});
+        final req = await client.getUrl(uri);
+        req.headers.set(HttpHeaders.authorizationHeader, _auth);
+        req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+        final resp = await req.close().timeout(const Duration(seconds: 20));
+        final body = await utf8.decodeStream(resp);
+        if (resp.statusCode != 200) throw JiraRequestException('Laden der Jira-Projekte', resp.statusCode);
+
+        final json = jsonDecode(body) as Map<String, dynamic>;
+        final page = ((json['values'] as List?) ?? const []).map((p) => (p as Map)['key'].toString().toUpperCase());
+        final before = keys.length;
+        keys.addAll(page);
+        if (json['isLast'] != false || keys.length == before) return keys;
+      }
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   // Optional: Keys → Summaries (ersetzt deinen Batch in main.dart)
   Future<Map<String, String>> fetchSummariesByKeys(Set<String> keys, {int batchSize = 50}) async {
     if (baseUrl.isEmpty || email.isEmpty || apiToken.isEmpty || keys.isEmpty) return {};
