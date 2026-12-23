@@ -4,7 +4,8 @@ publish_to: "none"
 version: 6.3.0+1
 
 environment:
-  sdk: ">=3.3.0 <4.0.0"
+  sdk: ">=3.11.0 <4.0.0"
+  flutter: ">=3.41.0"
 
 dependencies:
   flutter:
@@ -12,23 +13,23 @@ dependencies:
   flutter_localizations:
     sdk: flutter
   cupertino_icons: ^1.0.6
-  file_picker: ^8.0.6
+  file_picker: ^13.6.3
   provider: ^6.1.2
   intl: ^0.20.2
   shared_preferences: ^2.2.3
   http: ^1.2.2
   collection: ^1.18.0
   url_launcher: ^6.3.0
-  package_info_plus: ^8.0.0
-  archive: ^3.6.1
+  package_info_plus: ^10.2.2
+  archive: ^4.8.0
   ffi: ^2.1.0
-  flutter_markdown: ^0.7.4
+  flutter_markdown_plus: ^1.1.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  flutter_lints: ^4.0.0
-  flutter_launcher_icons: ^0.13.1
+  flutter_lints: ^6.0.0
+  flutter_launcher_icons: ^0.14.4
 
 flutter:
   uses-material-design: true

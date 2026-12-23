@@ -33,7 +33,7 @@ import 'widgets/preview_table.dart';
 import 'widgets/draft_log_tile.dart';
 import 'services/title_replacement_service.dart';
 import 'services/update_service.dart';
-import 'package:flutter_markdown/flutter_markdown.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -106,6 +106,11 @@ class AppState extends ChangeNotifier {
   Set<DateTime> selectedDates = {};  // For individual day selection
   bool dateSelectionRangeMode = true; // true = range, false = individual days
   
+  void selectDays(Set<DateTime> days) {
+    selectedDates = days;
+    notifyListeners();
+  }
+
   /// Returns the effective selected dates based on the current mode
   Set<DateTime> get effectiveSelectedDates {
     if (dateSelectionRangeMode && range != null) {
@@ -668,33 +673,6 @@ class _HomePageState extends State<HomePage> {
     return idx >= 0 ? ordered[idx].ticket : null;
   }
 
-  // Hilfsfunktion: kürzt eine Liste Arbeits-Intervalle (chronologisch) um N Minuten von hinten
-  List<WorkWindow> _trimPiecesFromEndBy(Duration cut, List<WorkWindow> pieces) {
-    if (cut <= Duration.zero || pieces.isEmpty) return pieces;
-    final res = <WorkWindow>[];
-    int totalCut = cut.inSeconds;
-
-    // von hinten nach vorn
-    for (int i = pieces.length - 1; i >= 0; i--) {
-      final w = pieces[i];
-      final len = w.duration.inSeconds;
-      if (totalCut <= 0) {
-        res.add(w);
-        continue;
-      }
-      if (totalCut >= len) {
-        totalCut -= len; // komplettes Fenster fällt weg
-        continue;
-      } else {
-        // kürze das letzte Fenster am Ende
-        res.add(WorkWindow(w.start, w.end.subtract(Duration(seconds: totalCut))));
-        totalCut = 0;
-      }
-    }
-    res.sort((a, b) => a.start.compareTo(b.start));
-    return res;
-  }
-
   /// Resolve Overlaps by "Punch Hole": Later (or more specific) meetings overwrite earlier ones.
   List<DraftLog> _resolveMeetingOverlaps(List<DraftLog> inputs) {
     if (inputs.isEmpty) return [];
@@ -1177,39 +1155,6 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _deltaBadge(DraftLog d) {
-    IconData icon;
-    Color color;
-    String tooltip;
-
-    switch (d.deltaState) {
-      case DeltaState.newEntry:
-        icon = Icons.fiber_new;
-        color = Colors.green;
-        tooltip = 'Neu – noch nicht in Jira vorhanden';
-        break;
-      case DeltaState.duplicate:
-        icon = Icons.check_circle;
-        color = Colors.grey;
-        tooltip = 'Duplikat – sehr ähnlich zu bestehendem Jira-Worklog';
-        break;
-      case DeltaState.overlap:
-        icon = Icons.warning_amber_rounded;
-        color = Colors.orange;
-        tooltip = 'Überlappung – schneidet bestehenden Jira-Worklog';
-        break;
-    }
-
-    return Tooltip(
-      message: tooltip,
-      child: Icon(
-        icon,
-        size: 18,
-        color: color,
-      ),
-    );
-  }
-
   Widget _deltaLegend() {
     return const Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1531,8 +1476,6 @@ class _HomePageState extends State<HomePage> {
         return dateA.compareTo(dateB);
       });
 
-    final meetingKey = context.read<AppState>().settings.meetingIssueKey;
-
     // Berechne maximale Ticket-Breite basierend auf der längsten Ticket-Nummer
     final maxTicketLength = drafts.fold<int>(0, (max, d) => d.issueKey.length > max ? d.issueKey.length : max);
     // Monospace-Schrift: ca. 8.5px pro Zeichen + etwas Puffer
@@ -1788,8 +1731,8 @@ class _HomePageState extends State<HomePage> {
 
   Future<List<IcsEvent>?> _readFromIcsFile() async {
     final selfEmail = context.read<AppState>().settings.jiraEmail;
-    final res = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['ics']);
-    final path = res?.files.single.path;
+    final picked = await FilePicker.pickFile(type: FileType.custom, allowedExtensions: ['ics']);
+    final path = picked?.path;
     if (path == null) return null;
     return parseIcs(await File(path).readAsString(), selfEmail: selfEmail).events;
   }
@@ -1811,8 +1754,8 @@ class _HomePageState extends State<HomePage> {
               onPressed: () async {
                 setState(() => _busy = true);
                 try {
-                  final res = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['csv']);
-                  final path = res?.files.single.path;
+                  final picked = await FilePicker.pickFile(type: FileType.custom, allowedExtensions: ['csv']);
+                  final path = picked?.path;
                   if (path != null) await _loadTimetacCsv(File(path));
                 } finally {
                   if (mounted) setState(() => _busy = false);
@@ -2123,8 +2066,7 @@ class _HomePageState extends State<HomePage> {
           _drafts = [];
           _log += 'Zeitraum: ${DateFormat('dd.MM.yyyy').format(rangeStart!)} – ${DateFormat('dd.MM.yyyy').format(rangeEnd!)}\n';
         } else if (!isRangeMode) {
-          state.selectedDates = tempSelection;
-          state.notifyListeners();
+          state.selectDays(tempSelection);
           _drafts = [];
           _log += 'Einzeltage: ${tempSelection.length} Tage ausgewählt\n';
         }
@@ -2412,7 +2354,6 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  String _hhmm(DateTime t) => '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
   bool _isSameDay(DateTime a, DateTime b) => a.year == b.year && a.month == b.month && a.day == b.day;
 
   Future<void> _openSettings(BuildContext context) async {
@@ -2548,15 +2489,15 @@ class _HomePageState extends State<HomePage> {
                             IconButton(
                               tooltip: 'Alle Einstellungen importieren (JSON)',
                               onPressed: () async {
-                                final result = await FilePicker.platform.pickFiles(
+                                final picked = await FilePicker.pickFile(
                                   type: FileType.custom,
                                   allowedExtensions: ['json'],
                                   dialogTitle: 'Einstellungen importieren',
                                 );
-                                if (result == null || result.files.isEmpty) return;
+                                final path = picked?.path;
+                                if (path == null) return;
                                 try {
-                                  final file = File(result.files.single.path!);
-                                  final jsonStr = await file.readAsString();
+                                  final jsonStr = await File(path).readAsString();
                                   final imported = SettingsModel.fromJson(jsonDecode(jsonStr) as Map<String, dynamic>);
                                   
                                   // Update all controllers
@@ -2686,15 +2627,13 @@ class _HomePageState extends State<HomePage> {
                                 );
                                 
                                 final jsonStr = const JsonEncoder.withIndent('  ').convert(exportSettings.toJson());
-                                final savePath = await FilePicker.platform.saveFile(
-                                  dialogTitle: 'Einstellungen exportieren',
-                                  fileName: 'chronos_settings.json',
-                                  type: FileType.custom,
-                                  allowedExtensions: ['json'],
-                                );
-                                if (savePath == null) return;
                                 try {
-                                  await File(savePath).writeAsString(jsonStr);
+                                  final saved = await FilePicker.saveFile(
+                                    dialogTitle: 'Einstellungen exportieren',
+                                    fileName: 'chronos_settings.json',
+                                    bytes: utf8.encode(jsonStr),
+                                  );
+                                  if (saved == null) return;
                                   if (ctx.mounted) {
                                     ScaffoldMessenger.of(ctx).showSnackBar(
                                       const SnackBar(content: Text('Einstellungen exportiert (ohne Tokens)')),
@@ -4198,9 +4137,9 @@ class _HomePageState extends State<HomePage> {
                  // Prüfe auf Überlappung
                  if (gapStart!.isBefore(p.end) && gapEnd!.isAfter(p.start)) {
                    // Wenn Start in oder vor Pause liegt -> Verschiebe auf Pausenende
-                   if (p.end.isAfter(gapStart!)) {
+                   if (p.end.isAfter(gapStart)) {
                      gapStart = p.end;
-                     gapEnd = gapStart!.add(doctorDuration);
+                     gapEnd = gapStart.add(doctorDuration);
                    }
                  }
                }

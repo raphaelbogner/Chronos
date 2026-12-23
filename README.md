@@ -86,8 +86,8 @@ Ein kompaktes Flutter-Tool, das **Arbeitszeiten aus Timetac (CSV)** mit **Outloo
 ## Installation
 
 ### Voraussetzungen
-- Flutter ≥ 3.19 (stable)
-- Dart ≥ 3.x
+- Flutter ≥ 3.41 (stable)
+- Dart ≥ 3.11
 - macOS/Windows/Linux mit Git
 - (Windows) Visual Studio Build Tools für Desktop-Build
 
