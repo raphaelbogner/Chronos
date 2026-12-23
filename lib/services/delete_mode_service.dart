@@ -1,6 +1,7 @@
 import 'package:intl/intl.dart';
 import 'jira_api.dart';
 import 'jira_worklog_api.dart';
+import 'request_limits.dart';
 
 class DeleteModeService {
   DeleteModeService({
@@ -36,6 +37,7 @@ class DeleteModeService {
     required DateTime from,
     required DateTime to,
     Set<String> alsoCheckIssues = const {},
+    void Function(int done, int total)? onProgress,
   }) async {
     final firstDay = DateTime(from.year, from.month, from.day);
     final dayAfter = DateTime(to.year, to.month, to.day + 1);
@@ -55,8 +57,14 @@ class DeleteModeService {
     };
 
     final byId = <String, JiraWorklog>{};
-    for (final key in issueKeys) {
-      for (final w in await worklogApi.fetchWorklogsForIssue(issueKeyOrId: key)) {
+    var done = 0;
+    final perIssue = await mapParallel(issueKeys.toList(), 5, (key) async {
+      final logs = await worklogApi.fetchWorklogsForIssue(issueKeyOrId: key, from: firstDay, to: dayAfter);
+      onProgress?.call(++done, issueKeys.length);
+      return logs;
+    });
+    for (final logs in perIssue) {
+      for (final w in logs) {
         if (w.authorAccountId != currentUserAccountId) continue;
         if (w.started.isBefore(firstDay) || !w.started.isBefore(dayAfter)) continue;
         byId.putIfAbsent(w.id, () => w);

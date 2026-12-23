@@ -7,13 +7,39 @@ import 'worklog_builder.dart';
 ///
 /// - Gleiches Ticket, (fast) gleiche Zeit → Duplikat
 /// - Zeit ist schon belegt, egal auf welchem Ticket → Überlappung
+/// - Zeit ist lückenlos belegt → zusätzlich [DraftLog.fullyBooked]
 void markExistingWorklogs(List<DraftLog> drafts, List<JiraWorklog> existing) {
+  int dayOf(DateTime t) => t.year * 10000 + t.month * 100 + t.day;
+  final byDay = <int, Set<JiraWorklog>>{};
+  for (final w in existing) {
+    (byDay[dayOf(w.started)] ??= {}).add(w);
+    (byDay[dayOf(w.end)] ??= {}).add(w);
+  }
+
   for (final d in drafts) {
-    d.deltaState = d.shouldSkipBooking ? DeltaState.newEntry : _stateFor(d, existing);
+    final nearby = {...?byDay[dayOf(d.start)], ...?byDay[dayOf(d.end)]};
+    d.deltaState = d.shouldSkipBooking ? DeltaState.newEntry : _stateFor(d, nearby);
+    d.fullyBooked = d.isDuplicate || (d.isOverlap && _isCovered(d, nearby));
   }
 }
 
-DeltaState _stateFor(DraftLog draft, List<JiraWorklog> existing) {
+/// Ob die ganze Zeit schon gebucht ist, z.B. auf ein anderes Ticket oder anders
+/// aufgeteilt. Bis zu eine Minute darf durch Rundung fehlen.
+bool _isCovered(DraftLog draft, Iterable<JiraWorklog> existing) {
+  final sorted = existing.toList()..sort((a, b) => a.started.compareTo(b.started));
+  var missing = Duration.zero;
+  var reached = draft.start;
+  for (final w in sorted) {
+    if (!w.end.isAfter(reached)) continue;
+    if (!w.started.isBefore(draft.end)) break;
+    if (w.started.isAfter(reached)) missing += w.started.difference(reached);
+    reached = w.end;
+  }
+  if (reached.isBefore(draft.end)) missing += draft.end.difference(reached);
+  return missing < const Duration(minutes: 1);
+}
+
+DeltaState _stateFor(DraftLog draft, Iterable<JiraWorklog> existing) {
   var state = DeltaState.newEntry;
 
   for (final w in existing) {

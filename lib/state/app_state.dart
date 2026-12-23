@@ -404,15 +404,17 @@ class AppState extends ChangeNotifier {
     return out;
   }
 
-  // Tickets, auf die in dieser Sitzung gebucht wurde (siehe refreshDuplicateState)
-  final Set<String> _bookedIssueKeys = {};
+  // In dieser Sitzung gebucht (siehe refreshDuplicateState)
+  final List<({String issueKey, DateTime start})> _booked = [];
 
   /// Lädt die vorhandenen Worklogs aus Jira und markiert Duplikate/Überlappungen.
   ///
   /// Wirft, wenn Jira nicht vollständig antwortet. Ohne diese Daten ist nicht
   /// erkennbar, was schon gebucht ist, also darf dann nicht gebucht werden.
-  Future<void> refreshDuplicateState(List<DraftLog> drafts) async {
-    _existingWorklogs = [];
+  Future<void> refreshDuplicateState(
+    List<DraftLog> drafts, {
+    void Function(int done, int total)? onProgress,
+  }) async {
     final bookable = drafts.where((d) => !d.shouldSkipBooking).toList();
 
     if (deltaModeEnabled && bookable.isNotEmpty) {
@@ -431,11 +433,24 @@ class AppState extends ChangeNotifier {
         currentUserAccountId: accountId,
       );
 
-      _existingWorklogs = await service.fetchMyWorklogs(
-        from: bookable.map((d) => d.start).reduce((a, b) => a.isBefore(b) ? a : b),
-        to: bookable.map((d) => d.end).reduce((a, b) => a.isAfter(b) ? a : b),
-        alsoCheckIssues: {...bookable.map((d) => d.issueKey), ..._bookedIssueKeys},
+      final first = bookable.map((d) => d.start).reduce((a, b) => a.isBefore(b) ? a : b);
+      final last = bookable.map((d) => d.end).reduce((a, b) => a.isAfter(b) ? a : b);
+      final from = DateTime(first.year, first.month, first.day);
+      final until = DateTime(last.year, last.month, last.day + 1);
+      bool inPeriod(DateTime t) => !t.isBefore(from) && t.isBefore(until);
+
+      final loaded = await service.fetchMyWorklogs(
+        from: first,
+        to: last,
+        alsoCheckIssues: {
+          ...bookable.map((d) => d.issueKey),
+          for (final b in _booked)
+            if (inPeriod(b.start)) b.issueKey,
+        },
+        onProgress: onProgress,
       );
+      // Außerhalb des Zeitraums gilt weiter, was schon bekannt ist
+      _existingWorklogs = [..._existingWorklogs.where((w) => !inPeriod(w.started)), ...loaded];
     }
 
     updateDuplicateMarkers(drafts);
@@ -448,7 +463,7 @@ class AppState extends ChangeNotifier {
 
   /// Merkt sich eine erfolgreiche Buchung, damit sie nicht erneut gesendet wird.
   void registerBooked(DraftLog draft, String issueKey) {
-    _bookedIssueKeys.add(issueKey);
+    _booked.add((issueKey: issueKey, start: draft.start));
     _existingWorklogs = [
       ..._existingWorklogs,
       JiraWorklog(

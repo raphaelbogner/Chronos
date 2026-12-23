@@ -50,6 +50,15 @@ void main() {
       expect(check(d, [booked(t(8), t(10), 'A-1')]), DeltaState.newEntry);
     });
 
+    test('time that is completely booked elsewhere needs no checking', () {
+      final d = draft(t(8), t(10), 'B-2');
+      check(d, [booked(t(9), t(11), 'A-1'), booked(t(7), t(9), 'C-3')]);
+      expect((d.isOverlap, d.fullyBooked, d.needsCheck), (true, true, false));
+
+      check(d, [booked(t(8), t(9), 'A-1')]); // eine Stunde fehlt
+      expect((d.isOverlap, d.fullyBooked, d.needsCheck), (true, false, true));
+    });
+
     test('pauses are never marked', () {
       expect(check(draft(t(12), t(13), '', isPause: true), [booked(t(8), t(17), 'A-1')]), DeltaState.newEntry);
     });

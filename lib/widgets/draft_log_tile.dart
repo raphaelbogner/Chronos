@@ -159,6 +159,7 @@ class _DraftLogTileState extends State<DraftLogTile> {
             if (d.isDoctorAppointment) const Tooltip(message: 'Bezahlte Nichtarbeitszeit (wird nicht gebucht)', child: Icon(Icons.schedule, size: 16, color: Colors.amber))
             else if (d.isPause) const Tooltip(message: 'Pause (wird nicht gebucht)', child: Icon(Icons.pause_circle_outline, size: 16, color: Colors.grey))
             else if (d.isDuplicate) const Tooltip(message: 'Schon in Jira gebucht (wird übersprungen)', child: Icon(Icons.check_circle, size: 16, color: Colors.grey))
+            else if (d.isOverlap && d.fullyBooked) const Tooltip(message: 'Zeit ist in Jira schon gebucht, auf ein anderes Ticket oder anders aufgeteilt (wird übersprungen)', child: Icon(Icons.check_circle_outline, size: 16, color: Colors.grey))
             else if (d.isOverlap) const Tooltip(message: 'Zeit ist in Jira schon belegt (wird übersprungen)', child: Icon(Icons.warning_amber_rounded, size: 16, color: Colors.orange))
             else if (d.isManuallyModified) const Tooltip(message: 'Manuell bearbeitet', child: Icon(Icons.edit, size: 16, color: Colors.blue))
             else const Icon(Icons.fiber_new, size: 16, color: Colors.green),

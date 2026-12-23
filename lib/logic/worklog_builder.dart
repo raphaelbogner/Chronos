@@ -34,6 +34,9 @@ class DraftLog {
 
   DeltaState deltaState;
 
+  /// Die ganze Zeit ist in Jira schon gebucht, evtl. auf ein anderes Ticket
+  bool fullyBooked = false;
+
   bool isManuallyModified;
   bool isPause; // Markiert Pausen-Einträge (werden nicht gebucht)
   bool isDoctorAppointment; // Markiert Arzttermine (werden nicht gebucht, zählen als Pause)
@@ -42,7 +45,7 @@ class DraftLog {
   bool get isDuplicate => deltaState == DeltaState.duplicate;
   bool get isOverlap => deltaState == DeltaState.overlap;
   bool get isNew => deltaState == DeltaState.newEntry;
-  bool get needsCheck => !shouldSkipBooking && (isOverlap || (isNew && (question != null || hasOpenTitleSuggestion)));
+  bool get needsCheck => !shouldSkipBooking && ((isOverlap && !fullyBooked) || (isNew && (question != null || hasOpenTitleSuggestion)));
   bool get hasOpenTitleSuggestion => titleSuggestions.isNotEmpty && !titleDecided && isNew;
   
   /// Ob dieser Eintrag beim Buchen übersprungen werden soll

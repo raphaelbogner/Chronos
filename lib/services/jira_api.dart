@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'request_limits.dart';
+
 /// Jira hat eine Anfrage mit einem Fehlerstatus beantwortet.
 class JiraRequestException implements Exception {
   JiraRequestException(this.action, this.statusCode);
@@ -88,6 +90,27 @@ class JiraApi {
     }
   }
 
+  /// Fragt [uri] ab und wartet, falls Jira gerade zu viele Anfragen bekommt.
+  Future<({int status, String body})> _get(Uri uri) async {
+    for (var attempt = 0;; attempt++) {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+      final Duration? wait;
+      try {
+        final req = await client.getUrl(uri);
+        req.headers
+          ..set(HttpHeaders.authorizationHeader, _auth)
+          ..set(HttpHeaders.acceptHeader, 'application/json');
+        final resp = await req.close().timeout(const Duration(seconds: 30));
+        final body = await utf8.decodeStream(resp);
+        wait = retryDelay(resp.statusCode, resp.headers.value(HttpHeaders.retryAfterHeader), attempt);
+        if (wait == null) return (status: resp.statusCode, body: body);
+      } finally {
+        client.close(force: true);
+      }
+      await Future<void>.delayed(wait);
+    }
+  }
+
   /// Führt eine rohe JQL-Query aus und gibt alle gefundenen Issue-Keys zurück.
   ///
   /// Wirft [JiraRequestException], wenn Jira nicht (vollständig) antwortet: Eine
@@ -98,35 +121,23 @@ class JiraApi {
     final keys = <String>[];
     String? pageToken;
 
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
-    try {
-      do {
-        final uri = Uri.parse('$_base/rest/api/3/search/jql').replace(queryParameters: {
-          'jql': jql,
-          'fields': 'key',
-          'maxResults': '$pageSize',
-          if (pageToken != null) 'nextPageToken': pageToken,
-        });
-        final req = await client.getUrl(uri);
-        req.headers.set(HttpHeaders.authorizationHeader, _auth);
-        req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-        final resp = await req.close().timeout(const Duration(seconds: 30));
-        final body = await utf8.decodeStream(resp);
+    do {
+      final uri = Uri.parse('$_base/rest/api/3/search/jql').replace(queryParameters: {
+        'jql': jql,
+        'fields': 'key',
+        'maxResults': '$pageSize',
+        if (pageToken != null) 'nextPageToken': pageToken,
+      });
+      final res = await _get(uri);
+      if (res.status < 200 || res.status >= 300) throw JiraRequestException('Jira-Suche', res.status);
 
-        if (resp.statusCode < 200 || resp.statusCode >= 300) {
-          throw JiraRequestException('Jira-Suche', resp.statusCode);
-        }
-
-        final json = jsonDecode(body) as Map<String, dynamic>;
-        for (final it in (json['issues'] as List?) ?? const []) {
-          final key = ((it as Map<String, dynamic>)['key'] ?? '').toString();
-          if (key.isNotEmpty) keys.add(key);
-        }
-        pageToken = json['nextPageToken'] as String?;
-      } while (pageToken != null && pageToken.isNotEmpty);
-    } finally {
-      client.close(force: true);
-    }
+      final json = jsonDecode(res.body) as Map<String, dynamic>;
+      for (final it in (json['issues'] as List?) ?? const []) {
+        final key = ((it as Map<String, dynamic>)['key'] ?? '').toString();
+        if (key.isNotEmpty) keys.add(key);
+      }
+      pageToken = json['nextPageToken'] as String?;
+    } while (pageToken != null && pageToken.isNotEmpty);
     return keys;
   }
 
@@ -168,25 +179,16 @@ class JiraApi {
         '$_base/rest/api/3/search/jql?jql=${Uri.encodeQueryComponent(jql)}&fields=summary&maxResults=${slice.length}',
       );
 
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-      try {
-        final req = await client.getUrl(uri);
-        req.headers.set(HttpHeaders.authorizationHeader, _auth);
-        req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-        final resp = await req.close().timeout(const Duration(seconds: 20));
-        if (resp.statusCode < 200 || resp.statusCode >= 300) continue;
-        final body = await utf8.decodeStream(resp);
-        final json = jsonDecode(body) as Map<String, dynamic>;
-        final issues = (json['issues'] as List?) ?? const [];
-        for (final it in issues) {
-          final m = it as Map<String, dynamic>;
-          final key = (m['key'] ?? '').toString();
-          final fields = (m['fields'] as Map?) ?? const {};
-          final summary = (fields['summary'] ?? '').toString();
-          if (key.isNotEmpty && summary.isNotEmpty) result[key] = summary;
-        }
-      } finally {
-        client.close(force: true);
+      final res = await _get(uri);
+      if (res.status < 200 || res.status >= 300) continue;
+      final json = jsonDecode(res.body) as Map<String, dynamic>;
+      final issues = (json['issues'] as List?) ?? const [];
+      for (final it in issues) {
+        final m = it as Map<String, dynamic>;
+        final key = (m['key'] ?? '').toString();
+        final fields = (m['fields'] as Map?) ?? const {};
+        final summary = (fields['summary'] ?? '').toString();
+        if (key.isNotEmpty && summary.isNotEmpty) result[key] = summary;
       }
     }
     return result;

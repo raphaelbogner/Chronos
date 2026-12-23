@@ -12,49 +12,10 @@ import 'package:intl/date_symbol_data_local.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Kleiner Jira-Ersatz: merkt sich gebuchte Worklogs. Die Suche liefert wie das
-/// echte Jira kurz nach dem Buchen noch nichts.
-class _FakeJira {
-  late HttpServer server;
-  final worklogs = <String, List<Map<String, dynamic>>>{};
-  var failWorklogReads = false;
-
-  int get bookings => worklogs.values.fold(0, (sum, l) => sum + l.length);
-
-  Future<void> start() async {
-    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    server.listen((req) async {
-      final path = req.uri.path;
-      Object body = {};
-      if (path.endsWith('/myself')) {
-        body = {'accountId': 'me'};
-      } else if (path.endsWith('/search/jql')) {
-        body = {'issues': []};
-      } else if (path.endsWith('/worklog')) {
-        final key = req.uri.pathSegments[req.uri.pathSegments.length - 2];
-        final logs = worklogs.putIfAbsent(key, () => []);
-        if (req.method == 'POST') {
-          final sent = jsonDecode(await utf8.decodeStream(req)) as Map<String, dynamic>;
-          logs.add({
-            ...sent,
-            'id': '$key-${logs.length}',
-            'author': {'accountId': 'me'}
-          });
-        } else {
-          if (failWorklogReads) req.response.statusCode = 500;
-          body = {'worklogs': logs, 'total': logs.length};
-        }
-      } else {
-        body = {'id': req.uri.pathSegments.last};
-      }
-      req.response.write(jsonEncode(body));
-      await req.response.close();
-    });
-  }
-}
+import 'support/fake_server.dart';
 
 void main() {
-  late _FakeJira jira;
+  late FakeServer jira;
 
   setUpAll(() => initializeDateFormatting('de_DE'));
 
@@ -79,7 +40,7 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
 
-    jira = _FakeJira();
+    jira = FakeServer();
     final state = AppState();
     await tester.runAsync(() async {
       await jira.start();
@@ -161,12 +122,11 @@ void main() {
     expect(comments.where((c) => c.contains('Abstimmung B')), hasLength(1));
   });
 
-  testWidgets('opening a week calculates it and filters by day', (tester) async {
+  testWidgets('the overview shows what needs checking and filters the list', (tester) async {
     await openAndCalculate(tester, meetings: ['Abstimmung'], titleRules: [
       TitleReplacementRule(triggerWord: 'Abstimmung', replacements: ['Analyse']),
     ]);
-    await tester.tap(find.text('KW 19 (ab 04.05.)'));
-    await settle(tester, () => find.textContaining('– 10.05.2026').evaluate().isNotEmpty && find.text('1 prüfen').evaluate().isNotEmpty);
+    expect(find.text('1 prüfen'), findsOneWidget);
     expect(find.text('8h 00m offen'), findsOneWidget);
 
     await tester.tap(find.text('Nur zu prüfende (1)'));

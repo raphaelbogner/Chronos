@@ -1,0 +1,66 @@
+import 'dart:convert';
+import 'dart:io';
+
+/// Kleiner Ersatz für Jira und GitLab: merkt sich gebuchte Worklogs. Die Suche liefert wie das
+/// echte Jira kurz nach dem Buchen noch nichts.
+class FakeServer {
+  late HttpServer server;
+  final worklogs = <String, List<Map<String, dynamic>>>{};
+  var failWorklogReads = false;
+
+  /// Lehnt jede so vielte Buchung wegen zu vieler Anfragen ab
+  int? limitEvery;
+  var rejected = 0;
+  var _posts = 0;
+
+  /// Commits, neueste zuerst wie bei GitLab
+  List<Map<String, dynamic>> commits = [];
+
+  /// Tickets, die die Jira-Suche schon kennt
+  Set<String> searchable = {};
+
+  int get bookings => worklogs.values.fold(0, (sum, l) => sum + l.length);
+
+  Future<void> start() async {
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((req) async {
+      final path = req.uri.path;
+      Object body = {};
+      if (path.endsWith('/repository/commits')) {
+        final page = int.parse(req.uri.queryParameters['page']!);
+        final size = int.parse(req.uri.queryParameters['per_page']!);
+        body = commits.skip((page - 1) * size).take(size).toList();
+      } else if (path.endsWith('/myself')) {
+        body = {'accountId': 'me'};
+      } else if (path.endsWith('/search/jql')) {
+        body = {
+          'issues': [
+            for (final key in searchable) {'key': key}
+          ]
+        };
+      } else if (path.endsWith('/worklog')) {
+        final key = req.uri.pathSegments[req.uri.pathSegments.length - 2];
+        final logs = worklogs.putIfAbsent(key, () => []);
+        if (req.method == 'POST' && limitEvery != null && ++_posts % limitEvery! == 0) {
+          rejected++;
+          req.response.statusCode = 429;
+          req.response.headers.set(HttpHeaders.retryAfterHeader, '1');
+        } else if (req.method == 'POST') {
+          final sent = jsonDecode(await utf8.decodeStream(req)) as Map<String, dynamic>;
+          logs.add({
+            ...sent,
+            'id': '$key-${logs.length}',
+            'author': {'accountId': 'me'}
+          });
+        } else {
+          if (failWorklogReads) req.response.statusCode = 500;
+          body = {'worklogs': logs, 'total': logs.length};
+        }
+      } else {
+        body = {'id': req.uri.pathSegments.last};
+      }
+      req.response.write(jsonEncode(body));
+      await req.response.close();
+    });
+  }
+}

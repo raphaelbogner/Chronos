@@ -30,10 +30,11 @@ Ein kompaktes Flutter-Tool, das **Arbeitszeiten aus Timetac (CSV)** mit **Outloo
 
 ### Worklog-Generierung
 
-- **Ablauf**: Woche öffnen → Unklares prüfen → **Buchen (Jira)**
-  - Ein Klick auf die Kalenderwoche wählt sie aus und berechnet sie, andere Zeiträume gehen über **Berechnen**
-  - Je Tag zeigt eine Karte, was offen, zu prüfen oder schon gebucht ist; ein Klick darauf filtert die Liste
-  - Zu prüfen sind geratene Tickets (kein Commit an dem Tag), Titelvorschläge und Überlappungen mit Jira
+- **Ablauf**: Daten laden (auch ein ganzes Jahr) → **Berechnen** → Monat wählen → Unklares prüfen → **Buchen**
+  - Karten je Monat und Tag zeigen, was offen, zu prüfen oder schon gebucht ist
+  - Der gewählte Monat, die Woche oder der Tag wird gezeigt und gebucht, vorausgewählt ist der erste offene Monat
+  - Das Buchen lässt sich anhalten und später fortsetzen, schon Gebuchtes wird übersprungen
+  - Zu prüfen sind geratene Tickets (kein Commit an dem Tag), Titelvorschläge und Zeiten, die in Jira nur teilweise gebucht sind
 - **Meeting-Ticket** und **Fallback-Ticket** definierbar
 - **Ticket-Picker** in der Worklog-Vorschau: Ticket pro Zeile wechseln via Suche nach Key oder Titel
 - **Bezahlte Nichtarbeitszeit** (Arzttermine) wird erkannt und als Info angezeigt, aber nicht gebucht

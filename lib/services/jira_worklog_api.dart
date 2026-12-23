@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'jira_api.dart' show JiraRequestException;
+import 'request_limits.dart';
 
 class JiraWorklogResponse {
   JiraWorklogResponse({required this.ok, this.body});
@@ -110,6 +111,33 @@ class JiraWorklogApi {
     return DateTime.parse(value).toLocal();
   }
 
+  /// Sendet eine Anfrage und wartet ab, falls Jira gerade zu viele bekommt.
+  Future<({int status, String body})> _send(String method, Uri uri, {Object? body}) async {
+    for (var attempt = 0;; attempt++) {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+      final Duration? wait;
+      try {
+        final req = await client.openUrl(method, uri);
+        req.headers
+          ..set(HttpHeaders.authorizationHeader, _auth)
+          ..set(HttpHeaders.acceptHeader, 'application/json');
+        if (body != null) {
+          req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
+          req.add(utf8.encode(jsonEncode(body)));
+        }
+        final resp = await req.close().timeout(const Duration(seconds: 30));
+        final text = await utf8.decodeStream(resp);
+        wait = retryDelay(resp.statusCode, resp.headers.value(HttpHeaders.retryAfterHeader), attempt);
+        if (wait == null) return (status: resp.statusCode, body: text);
+      } finally {
+        client.close(force: true);
+      }
+      await Future<void>.delayed(wait);
+    }
+  }
+
+  static bool _isOk(int status) => status >= 200 && status < 300;
+
   Future<JiraWorklogResponse> createWorklog({
     required String issueKeyOrId,
     required DateTime started,
@@ -124,22 +152,11 @@ class JiraWorklogApi {
       "comment": _adfFromText(comment),
     };
 
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
-      final req = await client.postUrl(uri);
-      req.headers.set(HttpHeaders.authorizationHeader, _auth);
-      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
-      req.add(utf8.encode(jsonEncode(body)));
-
-      final resp = await req.close().timeout(const Duration(seconds: 30));
-      final txt = await utf8.decodeStream(resp);
-      final ok = resp.statusCode >= 200 && resp.statusCode < 300;
-      return JiraWorklogResponse(ok: ok, body: txt.isEmpty ? null : txt);
+      final res = await _send('POST', uri, body: body);
+      return JiraWorklogResponse(ok: _isOk(res.status), body: res.body.isEmpty ? null : res.body);
     } catch (e) {
       return JiraWorklogResponse(ok: false, body: '$e');
-    } finally {
-      client.close(force: true);
     }
   }
 
@@ -149,19 +166,10 @@ class JiraWorklogApi {
   }) async {
     final uri = Uri.parse('$_base/rest/api/3/issue/${Uri.encodeComponent(issueKeyOrId)}/worklog/${Uri.encodeComponent(worklogId)}');
 
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
-      final req = await client.deleteUrl(uri);
-      req.headers.set(HttpHeaders.authorizationHeader, _auth);
-      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-
-      final resp = await req.close().timeout(const Duration(seconds: 30));
-      // 204 No Content ist normal bei Delete
-      return resp.statusCode >= 200 && resp.statusCode < 300;
-    } catch (e) {
+      return _isOk((await _send('DELETE', uri)).status);
+    } catch (_) {
       return false;
-    } finally {
-      client.close(force: true);
     }
   }
 
@@ -184,29 +192,23 @@ class JiraWorklogApi {
       body["comment"] = _adfFromText(comment);
     }
 
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
-      final req = await client.openUrl('PUT', uri);
-      req.headers.set(HttpHeaders.authorizationHeader, _auth);
-      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
-      req.add(utf8.encode(jsonEncode(body)));
-
-      final resp = await req.close().timeout(const Duration(seconds: 30));
-      final txt = await utf8.decodeStream(resp);
-      final ok = resp.statusCode >= 200 && resp.statusCode < 300;
-      return JiraWorklogResponse(ok: ok, body: txt.isEmpty ? null : txt);
+      final res = await _send('PUT', uri, body: body);
+      return JiraWorklogResponse(ok: _isOk(res.status), body: res.body.isEmpty ? null : res.body);
     } catch (e) {
       return JiraWorklogResponse(ok: false, body: '$e');
-    } finally {
-      client.close(force: true);
     }
   }
 
   /// Alle Worklogs eines Tickets. Ein nicht (mehr) vorhandenes Ticket ergibt eine
   /// leere Liste, jeder andere Fehler eine [JiraRequestException].
+  ///
+  /// Mit [from] und [to] liefert Jira nur Worklogs, die dazwischen beginnen.
+  /// Auf Sammeltickets liegen sonst oft tausende von allen Kollegen.
   Future<List<JiraWorklog>> fetchWorklogsForIssue({
     required String issueKeyOrId,
+    DateTime? from,
+    DateTime? to,
   }) async {
     final result = <JiraWorklog>[];
 
@@ -216,66 +218,52 @@ class JiraWorklogApi {
     while (true) {
       final uri = Uri.parse(
         '$_base/rest/api/3/issue/${Uri.encodeComponent(issueKeyOrId)}/worklog'
-        '?startAt=$startAt&maxResults=$maxResults',
+        '?startAt=$startAt&maxResults=$maxResults'
+        '${from == null ? '' : '&startedAfter=${from.millisecondsSinceEpoch - 1}'}'
+        '${to == null ? '' : '&startedBefore=${to.millisecondsSinceEpoch + 1}'}',
       );
 
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+      final res = await _send('GET', uri);
+      if (res.status == 404) break;
+      if (!_isOk(res.status)) throw JiraRequestException('Laden der Worklogs von $issueKeyOrId', res.status);
 
-      try {
-        final req = await client.getUrl(uri);
-        req.headers
-          ..set(HttpHeaders.authorizationHeader, _auth)
-          ..set(HttpHeaders.acceptHeader, 'application/json');
+      final json = jsonDecode(res.body) as Map;
+      final worklogs = (json['worklogs'] as List?) ?? const [];
+      final total = (json['total'] as num?)?.toInt() ?? worklogs.length;
 
-        final resp = await req.close().timeout(const Duration(seconds: 30));
-        final body = await utf8.decodeStream(resp);
+      for (final wl in worklogs) {
+        final m = wl as Map;
 
-        if (resp.statusCode == 404) break;
-        if (resp.statusCode < 200 || resp.statusCode >= 300) {
-          throw JiraRequestException('Laden der Worklogs von $issueKeyOrId', resp.statusCode);
+        final id = (m['id'] ?? '').toString();
+        final startedRaw = (m['started'] ?? '').toString();
+        final timeSpentSeconds = (m['timeSpentSeconds'] as num?)?.toInt() ?? 0;
+
+        final author = (m['author'] as Map?) ?? const {};
+        final authorAccountId = (author['accountId'] ?? '').toString();
+
+        if (id.isEmpty || startedRaw.isEmpty || timeSpentSeconds <= 0) {
+          continue;
         }
 
-        final json = jsonDecode(body) as Map;
-        final worklogs = (json['worklogs'] as List?) ?? const [];
-        final total = (json['total'] as num?)?.toInt() ?? worklogs.length;
+        final started = _parseJiraStarted(startedRaw);
 
-        for (final wl in worklogs) {
-          final m = wl as Map;
-
-          final id = (m['id'] ?? '').toString();
-          final startedRaw = (m['started'] ?? '').toString();
-          final timeSpentSeconds = (m['timeSpentSeconds'] as num?)?.toInt() ?? 0;
-
-          final author = (m['author'] as Map?) ?? const {};
-          final authorAccountId = (author['accountId'] ?? '').toString();
-
-          if (id.isEmpty || startedRaw.isEmpty || timeSpentSeconds <= 0) {
-            continue;
-          }
-
-          final started = _parseJiraStarted(startedRaw);
-
-          result.add(
-            JiraWorklog(
-              id: id,
-              issueKey: issueKeyOrId,
-              authorAccountId: authorAccountId,
-              started: started,
-              timeSpent: Duration(seconds: timeSpentSeconds),
-              comment: _textFromAdf(m['comment']).trim(),
-            ),
-          );
-        }
-
-        if (worklogs.isEmpty || startAt + worklogs.length >= total) {
-          break; // fertig paginiert
-        }
-
-        startAt += worklogs.length;
-      } finally {
-        // neuer Client im Loop, also hier schließen
-        client.close(force: true);
+        result.add(
+          JiraWorklog(
+            id: id,
+            issueKey: issueKeyOrId,
+            authorAccountId: authorAccountId,
+            started: started,
+            timeSpent: Duration(seconds: timeSpentSeconds),
+            comment: _textFromAdf(m['comment']).trim(),
+          ),
+        );
       }
+
+      if (worklogs.isEmpty || startAt + worklogs.length >= total) {
+        break; // fertig paginiert
+      }
+
+      startAt += worklogs.length;
     }
 
     return result;

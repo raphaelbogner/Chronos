@@ -1,6 +1,9 @@
 // lib/services/gitlab_api.dart  🆕 NEU: GitLab API + Commit-Modell
 import 'dart:convert';
+import 'dart:math';
 import 'package:http/http.dart' as http;
+
+import 'request_limits.dart';
 
 class GitlabCommit {
   GitlabCommit({
@@ -49,6 +52,16 @@ class GitlabApi {
         'Accept': 'application/json',
       };
 
+  /// Fragt [uri] ab und wartet, falls GitLab gerade zu viele Anfragen bekommt.
+  Future<http.Response> _get(Uri uri) async {
+    for (var attempt = 0;; attempt++) {
+      final res = await http.get(uri, headers: _headers).timeout(const Duration(seconds: 60));
+      final wait = retryDelay(res.statusCode, res.headers['retry-after'], attempt);
+      if (wait == null) return res;
+      await Future<void>.delayed(wait);
+    }
+  }
+
   /// Holt Commits eines Projekts innerhalb [since, until).
   /// Wenn [authorEmail] gesetzt ist, nutzt den Server-Filter (spart Bandbreite).
   /// Wirft [GitlabRequestException], wenn GitLab einen Fehler meldet.
@@ -58,12 +71,11 @@ class GitlabApi {
     required DateTime until,
     String? authorEmail,
     int perPage = 100,
-    int maxPages = 50,
   }) async {
     final out = <GitlabCommit>[];
     var page = 1;
 
-    while (page <= maxPages) {
+    while (true) {
       final qp = <String, String>{
         'since': since.toUtc().toIso8601String(),
         'until': until.toUtc().toIso8601String(),
@@ -79,7 +91,7 @@ class GitlabApi {
         '$baseUrl/api/v4/projects/${Uri.encodeComponent(projectId)}/repository/commits',
       ).replace(queryParameters: qp);
 
-      final res = await http.get(uri, headers: _headers);
+      final res = await _get(uri);
       if (res.statusCode != 200) throw GitlabRequestException(res.statusCode);
 
       final list = jsonDecode(res.body) as List<dynamic>;
@@ -134,7 +146,7 @@ class GitlabApi {
         // sonst zur Sicherheit dennoch inkrementieren (manche Instanzen senden keine Header)
         page += 1;
       } else {
-        page = int.tryParse(nextPage) ?? (page + 1);
+        page = max(page + 1, int.tryParse(nextPage) ?? 0);
       }
     }
 

@@ -28,7 +28,8 @@ Future<List<IcsEvent>> readOutlookCalendar(DateTime from, DateTime to) async {
   final output = process.stdout.transform(utf8.decoder).join();
   final errors = process.stderr.transform(const Utf8Decoder(allowMalformed: true)).join();
 
-  final exitCode = await process.exitCode.timeout(const Duration(minutes: 2), onTimeout: () {
+  final timeout = Duration(minutes: 2 + to.difference(from).inDays ~/ 30);
+  final exitCode = await process.exitCode.timeout(timeout, onTimeout: () {
     process.kill();
     throw OutlookException('Outlook antwortet nicht. Ist dort ein Dialog offen?');
   });

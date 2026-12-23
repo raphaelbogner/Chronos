@@ -2,13 +2,14 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
 import '../logic/commit_assignment.dart';
-import '../logic/date_utils.dart';
 import '../logic/draft_builder.dart';
 import '../logic/draft_editing.dart';
+import '../logic/period_filter.dart';
 import '../logic/ticket_parser.dart';
 import '../logic/worklog_builder.dart';
 import '../models/models.dart';
@@ -20,6 +21,7 @@ import '../services/jira_adjustment_service.dart';
 import '../services/jira_api.dart';
 import '../services/jira_worklog_api.dart';
 import '../services/outlook_calendar.dart';
+import '../services/request_limits.dart';
 import '../services/time_comparison_service.dart';
 import '../services/timetac_downloads.dart';
 import '../services/update_service.dart';
@@ -27,7 +29,7 @@ import '../state/app_state.dart';
 import '../widgets/draft_log_tile.dart';
 import '../widgets/insert_divider.dart';
 import '../widgets/preview_table.dart';
-import '../widgets/week_overview.dart';
+import '../widgets/period_overview.dart';
 import 'comparison_dialogs.dart';
 import 'day_picker_dialog.dart';
 import 'delete_mode_screen.dart';
@@ -45,6 +47,7 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   bool _busy = false;
+  String? _busyText; // was gerade passiert
   String _log = '';
   List<DraftLog> _drafts = [];
   List<DraftLog> _originalDrafts = []; // Backup for reset
@@ -77,7 +80,12 @@ class _HomePageState extends State<HomePage> {
     d.question = null;
   }
 
-  DateTime? _dayFilter; // nur diesen Tag zeigen
+  PeriodFilter _chosenPeriod = const PeriodFilter();
+
+  /// Der Ausschnitt, der gezeigt und gebucht wird. Nach dem Löschen oder
+  /// Verschieben kann die Auswahl leer sein, dann gilt wieder die Vorauswahl.
+  PeriodFilter get _period =>
+      _drafts.any((d) => _chosenPeriod.contains(d.start)) ? _chosenPeriod : PeriodFilter.startFor(_drafts);
   bool _onlyToCheck = false;
 
   /// Bestätigte Meeting-Titel (Original → Auswahl), gelten auch beim nächsten Berechnen
@@ -171,14 +179,11 @@ class _HomePageState extends State<HomePage> {
     }
 
     if (_tabIndex == 2) {
-      // Geplante Worklogs
-      if (_drafts.isEmpty) {
-        return const Padding(
-          padding: EdgeInsets.all(12.0),
-          child: Text('Noch keine geplanten Worklogs.'),
-        );
-      }
-      return _plannedList(context, _drafts);
+      // Geplante Worklogs, die Liste selbst baut _plannedSlivers
+      return const Padding(
+        padding: EdgeInsets.all(12.0),
+        child: Text('Noch keine geplanten Worklogs.'),
+      );
     }
 
     // Logs (_tabIndex == 3)
@@ -195,6 +200,7 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
     final locked = !state.isAllConfigured;
+    final showPlanned = _tabIndex == 2 && _drafts.isNotEmpty;
 
     if (state.settings.noGitlabAccount && !_shownGitlabWarning) {
       // Post-Frame callback to show dialog
@@ -297,18 +303,29 @@ class _HomePageState extends State<HomePage> {
             absorbing: locked || _busy,
             child: _tabIndex == 0
                 ? const DeleteModeScreen()
-                : SingleChildScrollView(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      spacing: 12,
-                      children: [
-                        _buildImportButtons(context),
-                        _buildRangePicker(context),
-                        _buildCalculateButtons(context),
-                        _switchedSection(context),
-                      ],
-                    ),
+                : CustomScrollView(
+                    slivers: [
+                      SliverPadding(
+                        padding: const EdgeInsets.all(12),
+                        sliver: SliverMainAxisGroup(
+                          slivers: [
+                            SliverToBoxAdapter(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                spacing: 12,
+                                children: [
+                                  _buildImportButtons(context),
+                                  _buildRangePicker(context),
+                                  _buildCalculateButtons(context),
+                                  if (!showPlanned) _switchedSection(context) else const SizedBox.shrink(),
+                                ],
+                              ),
+                            ),
+                            if (showPlanned) ..._plannedSlivers(context, _drafts),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
           ),
           if (locked) _lockOverlay(context, state),
@@ -495,14 +512,14 @@ class _HomePageState extends State<HomePage> {
       alignment: Alignment.center,
       child: Card(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        child: const Padding(
-          padding: EdgeInsets.all(20),
+        child: Padding(
+          padding: const EdgeInsets.all(20),
           child: Row(mainAxisSize: MainAxisSize.min, children: [
-            SizedBox(width: 8),
-            CircularProgressIndicator(),
-            SizedBox(width: 16),
-            Text('Bitte warten…'),
-            SizedBox(width: 8),
+            const SizedBox(width: 8),
+            const CircularProgressIndicator(),
+            const SizedBox(width: 16),
+            Text(_busyText ?? 'Bitte warten…'),
+            const SizedBox(width: 8),
           ]),
         ),
       ),
@@ -548,17 +565,16 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
-  Widget _plannedList(BuildContext context, List<DraftLog> drafts) {
+  List<Widget> _plannedSlivers(BuildContext context, List<DraftLog> drafts) {
     // Zeiten und Tickets sind hier editierbar, die Markierung muss mitziehen
     context.read<AppState>().updateDuplicateMarkers(drafts);
 
     final settings = context.read<AppState>().settings;
     final jira = JiraApi(baseUrl: settings.jiraBaseUrl, email: settings.jiraEmail, apiToken: settings.jiraApiToken);
-    var dayFilter = _dayFilter;
-    if (dayFilter != null && !drafts.any((d) => isSameDay(d.start, dayFilter!))) dayFilter = null;
+    final period = _period;
+    final shown = drafts.where((d) => period.contains(d.start)).toList();
     final byDay = <String, List<DraftLog>>{};
-    for (final d in drafts) {
-      if (dayFilter != null && !isSameDay(d.start, dayFilter)) continue;
+    for (final d in shown) {
       if (_onlyToCheck && !d.needsCheck) continue;
       final key = DateFormat('dd.MM.yyyy').format(d.start);
       (byDay[key] ??= []).add(d);
@@ -570,15 +586,16 @@ class _HomePageState extends State<HomePage> {
         return dateA.compareTo(dateB);
       });
 
-    final openTitles = drafts.where((d) => d.hasOpenTitleSuggestion).length;
-    final toCheck = drafts.where((d) => d.needsCheck).length;
+    final openTitles = shown.where((d) => d.hasOpenTitleSuggestion).length;
+    final toCheck = shown.where((d) => d.needsCheck).length;
 
     // Berechne maximale Ticket-Breite basierend auf der längsten Ticket-Nummer
     final maxTicketLength = drafts.fold<int>(0, (max, d) => d.issueKey.length > max ? d.issueKey.length : max);
     // Monospace-Schrift: ca. 8.5px pro Zeichen + etwas Puffer
     final ticketWidth = (maxTicketLength * 8.5 + 12).clamp(80.0, 200.0);
 
-    return Card(
+    final header = Card(
+      margin: EdgeInsets.zero,
       child: Padding(
         padding: const EdgeInsets.all(12.0),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -596,10 +613,10 @@ class _HomePageState extends State<HomePage> {
           const SizedBox(height: 8),
           _deltaLegend(),
           const SizedBox(height: 12),
-          WeekOverview(
+          PeriodOverview(
             drafts: drafts,
-            selectedDay: dayFilter,
-            onDaySelected: (day) => setState(() => _dayFilter = day),
+            period: period,
+            onChanged: (period) => setState(() => _chosenPeriod = period),
           ),
           const SizedBox(height: 12),
           Wrap(
@@ -617,7 +634,24 @@ class _HomePageState extends State<HomePage> {
           ),
           const SizedBox(height: 16),
           if (dayKeys.isEmpty) const Text('Nichts mehr zu prüfen.'),
-          for (final day in dayKeys) ...[
+        ]),
+      ),
+    );
+
+    // Nur sichtbare Tage werden gezeichnet, ein ganzes Jahr hat sonst tausende Zeilen
+    return [
+      SliverToBoxAdapter(child: header),
+      SliverList.builder(
+        itemCount: dayKeys.length,
+        itemBuilder: (context, index) {
+          final day = dayKeys[index];
+          return Card(
+            margin: const EdgeInsets.only(top: 12),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
             Builder(builder: (context) {
               final dayLogs = drafts.where((d) => isSameDay(d.start, byDay[day]!.first.start));
               // Gesamtdauer: Pausen ausschließen, bezahlte Nichtarbeitszeit einschließen
@@ -746,11 +780,13 @@ class _HomePageState extends State<HomePage> {
                   );
                 }),
               ),
-            const Divider(),
-          ],
-        ]),
+                ],
+              ),
+            ),
+          );
+        },
       ),
-    );
+    ];
   }
 
   Future<void> _loadLatestTimetacCsv() async {
@@ -977,7 +1013,6 @@ class _HomePageState extends State<HomePage> {
     
     final isRangeMode = state.dateSelectionRangeMode;
     final selectedCount = state.selectedDates.length;
-    final weeks = _weeks(state);
 
     return Card(
       child: Padding(
@@ -985,21 +1020,6 @@ class _HomePageState extends State<HomePage> {
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text('Datumsbereich', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),
-          if (weeks.isNotEmpty) ...[
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final monday in weeks)
-                  ChoiceChip(
-                    label: Text('KW ${isoWeekNumber(monday)} (ab ${DateFormat('dd.MM.').format(monday)})'),
-                    selected: _isSelectedWeek(state, monday),
-                    onSelected: (_) => _openWeek(monday),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-          ],
           Row(children: [
             FilledButton.tonalIcon(
               onPressed: dates.isEmpty
@@ -1023,50 +1043,48 @@ class _HomePageState extends State<HomePage> {
     );
   }
   
-  /// Montage der letzten Wochen mit Timetac-Daten, neueste zuerst.
-  List<DateTime> _weeks(AppState state) {
-    final weeks = {for (final row in state.timetac) mondayOf(row.date)}.toList()..sort((a, b) => b.compareTo(a));
-    return weeks.take(8).toList();
+  void _showProgress(String text) {
+    if (mounted) setState(() => _busyText = text);
   }
 
-  bool _isSelectedWeek(AppState state, DateTime monday) {
-    final range = state.range;
-    return state.dateSelectionRangeMode &&
-        range != null &&
-        range.start == monday &&
-        range.end == DateTime(monday.year, monday.month, monday.day + 6);
+  /// Fragt nach, bevor ungebuchte Änderungen verloren gehen.
+  Future<bool> _confirmDiscard() async {
+    if (!_drafts.any((d) => d.isManuallyModified && d.isNew)) return true;
+    return await _confirm(
+      'Änderungen verwerfen?',
+      'Deine Änderungen an den geplanten Worklogs sind noch nicht gebucht und gehen dabei verloren.',
+      'Verwerfen',
+    );
   }
 
-  /// Öffnet eine Woche und berechnet sie, sofern alle Daten geladen sind.
-  Future<void> _openWeek(DateTime monday) async {
-    final state = context.read<AppState>();
-    if (_drafts.any((d) => d.isManuallyModified && d.isNew)) {
-      final discard = await showDialog<bool>(
+  Future<bool> _confirm(String title, String body, String action) async =>
+      await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('Woche wechseln?'),
-          content: const Text('Deine Änderungen an den geplanten Worklogs sind noch nicht gebucht und gehen verloren.'),
+          title: Text(title),
+          content: Text(body),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Abbrechen')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Verwerfen und wechseln')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(action)),
           ],
         ),
-      );
-      if (discard != true || !mounted) return;
-    }
+      ) ??
+      false;
 
-    final sunday = DateTime(monday.year, monday.month, monday.day + 6);
-    setState(() {
-      _drafts = [];
-      _log += 'Woche: KW ${isoWeekNumber(monday)}\n';
-      state.selectRange(DateTimeRange(start: monday, end: sunday));
-    });
-    if (state.isAllConfigured && state.hasCsv && state.hasIcs) await _calculate(context);
+  /// Monate mit Arbeitszeit, für die der Kalender keinen einzigen Termin enthält.
+  List<String> _monthsWithoutEvents(AppState state, List<DateTime> days) {
+    if (state.icsEvents.any((e) => (e.rrule ?? '').isNotEmpty)) return const []; // Serien reichen über Monate
+    final withEvents = {for (final e in state.icsEvents) (e.start.year, e.start.month)};
+    return {
+      for (final d in days)
+        if (!withEvents.contains((d.year, d.month)) && state.workWindowsForDay(d).isNotEmpty)
+          DateFormat('MMMM yyyy', 'de_DE').format(d),
+    }.toList();
   }
 
   Future<void> _pickDays(DateTime minDate, DateTime maxDate) async {
     final picked = await showDayPicker(context, minDate, maxDate);
-    if (picked == null || !mounted) return;
+    if (picked == null || !mounted || !await _confirmDiscard() || !mounted) return;
     final state = context.read<AppState>();
     final fmt = DateFormat('dd.MM.yyyy');
     final range = picked.range;
@@ -1099,7 +1117,11 @@ class _HomePageState extends State<HomePage> {
           children: [
             Row(children: [
               FilledButton.icon(
-                onPressed: canCalculate ? () => _calculate(context) : null,
+                onPressed: canCalculate
+                    ? () async {
+                        if (await _confirmDiscard() && context.mounted) await _calculate(context);
+                      }
+                    : null,
                 icon: const Icon(Icons.calculate),
                 label: const Text('Berechnen'),
               ),
@@ -1107,7 +1129,7 @@ class _HomePageState extends State<HomePage> {
               FilledButton.icon(
                 onPressed: locked || _drafts.isEmpty ? null : () => _bookToJira(context),
                 icon: const Icon(Icons.send),
-                label: const Text('Buchen (Jira)'),
+                label: Text(_period.isEverything ? 'Buchen (Jira)' : 'Buchen: ${_period.label}'),
               ),
               const SizedBox(width: 64), // Mehr Abstand
               FilledButton.icon(
@@ -1182,12 +1204,32 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _buildLogBox() => Card(
+  Widget _buildLogBox() {
+    const shownLines = 1000; // ein ganzes Jahr hat weit mehr
+    final lines = _log.split('\n');
+    final hidden = lines.length > shownLines ? lines.length - shownLines : 0;
+    return Card(
         child: Padding(
           padding: const EdgeInsets.all(12.0),
-          child: SelectableText(_log, style: const TextStyle(fontFamily: 'monospace')),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 8,
+            children: [
+              TextButton.icon(
+                onPressed: () => Clipboard.setData(ClipboardData(text: _log)),
+                icon: const Icon(Icons.copy, size: 16),
+                label: const Text('Ganzes Log kopieren'),
+              ),
+              if (hidden > 0) Text('Hier stehen die letzten $shownLines Zeilen, $hidden ältere sind ausgeblendet.'),
+              SelectableText(
+                lines.skip(hidden).join('\n'),
+                style: const TextStyle(fontFamily: 'monospace'),
+              ),
+            ],
+          ),
         ),
       );
+  }
 
   Future<void> _calculate(BuildContext context) async {
     final state = context.read<AppState>();
@@ -1207,6 +1249,7 @@ class _HomePageState extends State<HomePage> {
 
     try {
       clearIcsDayCache(); // defensiv
+      _showProgress('Lade Jira-Projekte…');
       await state.loadJiraProjectKeys();
 
       // CSV-Tage ermitteln
@@ -1275,7 +1318,8 @@ class _HomePageState extends State<HomePage> {
         final perProject = <String, int>{};
         int totalFetched = 0;
 
-        for (final id in ids) {
+        _showProgress('Lade GitLab-Commits aus ${ids.length} Projekt(en)…');
+        await mapParallel(ids, 4, (id) async {
           final List<GitlabCommit> commits;
           try {
             commits = await api.fetchCommits(
@@ -1287,12 +1331,12 @@ class _HomePageState extends State<HomePage> {
           } catch (e) {
             warnings.add('GitLab-Projekt $id konnte nicht geladen werden ($e). '
                 'Arbeitszeit kann dadurch auf dem falschen Ticket landen.');
-            continue;
+            return;
           }
           allFetched.addAll(commits);
           totalFetched += commits.length;
           perProject[id] = (perProject[id] ?? 0) + commits.length;
-        }
+        });
 
         state.gitlabCommits = allFetched;
 
@@ -1313,12 +1357,20 @@ class _HomePageState extends State<HomePage> {
         _log += 'GitLab deaktiviert – kein Commit-basiertes Routing.\n';
       }
 
+      final missingMonths = _monthsWithoutEvents(state, csvDays);
+      if (missingMonths.isNotEmpty) {
+        warnings.add('Der geladene Kalender enthält keinen einzigen Termin für: ${missingMonths.join(', ')}. '
+            'Lade ihn für den ganzen Zeitraum neu, sonst werden Meetings als Arbeit gebucht.');
+      }
+
+      _showProgress('Berechne ${csvDays.length} Tage…');
+      final dayLog = StringBuffer();
       final allDrafts = <DraftLog>[];
       final builder = DraftBuilder(
         state: state,
         commits: ordered,
         titleChoices: _titleChoices,
-        log: (line) => _log += line,
+        log: dayLog.write,
       );
 
       for (final day in csvDays) {
@@ -1338,6 +1390,8 @@ class _HomePageState extends State<HomePage> {
 
       }
 
+      _log += dayLog.toString();
+
       // -------- Summaries laden (nur für Anzeige) --------
       final overrideKeys = _issueOverrides.values.where((e) => e.trim().isNotEmpty).toSet();
       final nonMeetingKeys = allDrafts
@@ -1348,6 +1402,7 @@ class _HomePageState extends State<HomePage> {
       final needSummaries = {...nonMeetingKeys, ...overrideKeys};
       Map<String, String> summaries = {};
       if (needSummaries.isNotEmpty) {
+        _showProgress('Lade Titel von ${needSummaries.length} Tickets…');
         summaries = await jira.fetchSummariesByKeys(needSummaries);
         _log += 'Jira Summaries geholt: ${summaries.length}/${needSummaries.length}\n';
       }
@@ -1364,7 +1419,10 @@ class _HomePageState extends State<HomePage> {
     }
 
       try {
-        await state.refreshDuplicateState(allDrafts);
+        await state.refreshDuplicateState(
+          allDrafts,
+          onProgress: (done, total) => _showProgress('Gleiche mit Jira ab: Ticket $done von $total…'),
+        );
       } catch (e) {
         warnings.add('Der Abgleich mit Jira ist fehlgeschlagen ($e). '
             'Bereits gebuchte Einträge sind deshalb nicht markiert. '
@@ -1374,7 +1432,7 @@ class _HomePageState extends State<HomePage> {
       // Drafts direkt übernehmen, note NICHT mit Titeln anreichern
       setState(() {
         _drafts = allDrafts;
-        _dayFilter = null;
+        _chosenPeriod = PeriodFilter.startFor(allDrafts);
         _onlyToCheck = false;
         _originalDrafts = allDrafts.map((d) => d.copy()).toList();
       });
@@ -1386,10 +1444,12 @@ class _HomePageState extends State<HomePage> {
       _log += 'Drafts: ${allDrafts.length}\n';
     } catch (e, st) {
       _log += 'EXCEPTION in Berechnung: $e\n$st\n';
+      warnings.add('Die Berechnung wurde abgebrochen: $e');
     } finally {
       setState(() {
         _tabIndex = 2; // Wechsle zu "Geplante Worklogs" Tab
         _busy = false;
+        _busyText = null;
       });
     }
 
@@ -1413,22 +1473,42 @@ class _HomePageState extends State<HomePage> {
       return;
     }
 
+    final period = _period;
+    final drafts = _drafts.where((d) => period.contains(d.start)).toList();
+    final months = PeriodFilter.monthsOf(drafts);
+    if (months.length > 1) {
+      final summary = DraftSummary.of(drafts);
+      final confirmed = await _confirm(
+        '${months.length} Monate auf einmal buchen?',
+        '${summary.openCount} Einträge mit zusammen ${formatDuration(summary.open)} werden in Jira angelegt.'
+            '${summary.toCheck == 0 ? '' : '\n${summary.toCheck} davon sind noch zu prüfen.'}\n\n'
+            'Wähle oben einen Monat, wenn du lieber Monat für Monat buchen möchtest.',
+        'Alles buchen',
+      );
+      if (!confirmed || !context.mounted) return;
+    }
+
     setState(() {
       _busy = true;
+      _busyText = 'Prüfe vorhandene Buchungen in Jira…';
       _log += 'Prüfe vorhandene Buchungen in Jira…\n';
     });
 
     // Direkt vor dem Buchen neu abgleichen: Seit dem Berechnen können Tickets
     // geändert oder Einträge gebucht worden sein.
     try {
-      for (final d in _drafts) {
+      for (final d in drafts) {
         d.issueKey = _issueOverrides[_draftKey(d)] ?? d.issueKey;
       }
-      await state.refreshDuplicateState(_drafts);
+      await state.refreshDuplicateState(
+        drafts,
+        onProgress: (done, total) => _showProgress('Prüfe vorhandene Buchungen: Ticket $done von $total…'),
+      );
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _busy = false;
+        _busyText = null;
         _log += 'FEHLER: Abgleich mit Jira fehlgeschlagen, nichts gebucht: $e\n';
       });
       await showMessageDialog(context, 
@@ -1442,6 +1522,7 @@ class _HomePageState extends State<HomePage> {
     setState(() => _log += 'Sende an Jira…\n');
 
     // Progress-Dialog mit ValueNotifier für Live-Updates
+    var stopped = false;
     final progressNotifier = ValueNotifier<(int, int, String)>((0, 1, 'Vorbereitung...'));
     
     showDialog(
@@ -1468,6 +1549,15 @@ class _HomePageState extends State<HomePage> {
               );
             },
           ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                stopped = true;
+                progressNotifier.value = (progressNotifier.value.$1, progressNotifier.value.$2, 'Wird angehalten…');
+              },
+              child: const Text('Anhalten'),
+            ),
+          ],
         ),
       ),
     );
@@ -1488,7 +1578,7 @@ class _HomePageState extends State<HomePage> {
       final skippedDrafts = <DraftLog>[];
       final draftsToSend = <DraftLog>[];
 
-      for (final d in _drafts) {
+      for (final d in drafts) {
         // Pausen und Arzttermine niemals buchen
         if (d.shouldSkipBooking) continue;
         
@@ -1535,8 +1625,9 @@ class _HomePageState extends State<HomePage> {
       // ---------- Issues auflösen (nur für die, die wir WIRKLICH schicken) ----------
       final keys = draftsToSend.map((d) => d.issueKey).toSet().toList();
       final keyToId = <String, String>{};
-      for (final k in keys) {
-        final id = await jira.resolveIssueId(k);
+      final ids = await mapParallel(keys, 5, jira.resolveIssueId);
+      for (final (i, k) in keys.indexed) {
+        final id = ids[i];
         if (id != null) {
           _log += 'Resolved $k → $id\n';
           keyToId[k] = id;
@@ -1548,9 +1639,10 @@ class _HomePageState extends State<HomePage> {
       int ok = 0, fail = 0;
       var totalBookedDuration = Duration.zero;
       final failures = <String>[];
+      var failuresInARow = 0;
       final total = draftsToSend.length;
 
-      for (int i = 0; i < draftsToSend.length; i++) {
+      for (int i = 0; i < draftsToSend.length && !stopped; i++) {
         final d = draftsToSend[i];
         final key = d.issueKey;
         final keyOrId = keyToId[key] ?? key;
@@ -1576,6 +1668,7 @@ class _HomePageState extends State<HomePage> {
         );
         if (res.ok) {
           ok++;
+          failuresInARow = 0;
           totalBookedDuration += d.duration;
           state.registerBooked(d, key);
           _log += 'OK (Jira) $key '
@@ -1585,12 +1678,19 @@ class _HomePageState extends State<HomePage> {
           fail++;
           final line = 'FEHLER $key ${DateFormat('dd.MM.yyyy HH:mm').format(d.start)}: ${res.body ?? ''}';
           failures.add(line);
+          if (++failuresInARow == 5) stopped = true; // Jira oder Verbindung gestört
           _log += '$line\n';
         }
       }
 
       final skippedCount = skippedDrafts.length;
-      
+      final notSent = total - ok - fail;
+      final stopNote = notSent == 0
+          ? ''
+          : '${failuresInARow == 5 ? 'Nach 5 Fehlern in Folge angehalten' : 'Angehalten'}: $notSent Einträge sind noch offen. '
+              'Beim nächsten Buchen geht es dort weiter.\n\n';
+      _log += stopNote;
+
       // Gesamtzeit der erfolgreich gebuchten Worklogs
       final totalHours = totalBookedDuration.inHours;
       final totalMinutes = totalBookedDuration.inMinutes.remainder(60);
@@ -1624,7 +1724,7 @@ class _HomePageState extends State<HomePage> {
             ..writeln(skippedDetails);
         }
 
-        await showMessageDialog(context, 'Buchen erfolgreich', msg.toString());
+        await showMessageDialog(context, notSent == 0 ? 'Buchen erfolgreich' : 'Buchen angehalten', '$stopNote$msg');
       } else {
         final details = failures.take(25).join('\n');
 
@@ -1654,7 +1754,7 @@ class _HomePageState extends State<HomePage> {
 
         await showMessageDialog(context, 
           'Buchen teilweise/fehlgeschlagen',
-          msg.toString(),
+          '$stopNote$msg',
         );
       }
     } catch (e, st) {
@@ -1666,6 +1766,7 @@ class _HomePageState extends State<HomePage> {
         if (context.mounted) Navigator.of(context).pop(); // Progress-Dialog schließen
         setState(() {
           _busy = false;
+          _busyText = null;
         });
       }
     }

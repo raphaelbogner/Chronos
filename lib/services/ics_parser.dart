@@ -185,8 +185,7 @@ List<IcsEvent> _expandRecurringForWindow({
       continue;
     }
 
-    final until = _parseUntil(rule.untilRaw);
-    final count = rule.count;
+    final until = rule.count == null ? _parseUntil(rule.untilRaw) : _lastOfCount(e, rule, rule.count!);
     final duration = e.end.difference(e.start);
 
     final excluded = <DateTime>[
@@ -196,20 +195,18 @@ List<IcsEvent> _expandRecurringForWindow({
     bool isExcluded(DateTime dt) =>
         excluded.any((ex) => ex.year == dt.year && ex.month == dt.month && ex.day == dt.day);
 
-    var occurrences = 0;
+    // Direkt vor dem Zeitraum beginnen statt beim oft Jahre alten ersten Termin
+    final daysBefore = from.difference(e.start).inDays - duration.inDays - 2;
+    final firstDay = daysBefore > 0 ? daysBefore : 0;
 
-    for (var i = 0;; i++) {
+    for (var i = firstDay;; i++) {
       // Kalendertage statt 24-Stunden-Schritte, damit die Uhrzeit über die
       // Zeitumstellung hinweg gleich bleibt
       final start =
           DateTime(e.start.year, e.start.month, e.start.day + i, e.start.hour, e.start.minute, e.start.second);
       if (start.isAfter(to)) break;
       if (until != null && start.isAfter(until)) break;
-      if (count != null && occurrences >= count) break;
-      if (!rule.occursOn(start)) continue;
-
-      occurrences++; // COUNT zählt auch abgesagte und verschobene Termine mit
-      if (isExcluded(start)) continue;
+      if (!rule.occursOn(start) || isExcluded(start)) continue;
 
       final end = start.add(duration);
       if (end.isBefore(from)) continue;
@@ -234,6 +231,21 @@ List<IcsEvent> _expandRecurringForWindow({
 
   return out;
 }
+
+final _lastOfCountCache = Expando<DateTime>();
+
+/// Ende des Tages, an dem der letzte von [count] Terminen liegt. COUNT zählt auch
+/// abgesagte und verschobene Termine mit.
+DateTime _lastOfCount(IcsEvent e, RecurrenceRule rule, int count) => _lastOfCountCache[e] ??= () {
+      final first = e.start;
+      var occurrences = 0;
+      var i = 0;
+      // UTC, weil lokale Datumsrechnung hier um ein Vielfaches langsamer ist
+      for (; i < 366 * 50; i++) {
+        if (rule.occursOn(DateTime.utc(first.year, first.month, first.day + i)) && ++occurrences >= count) break;
+      }
+      return DateTime(first.year, first.month, first.day + i, 23, 59, 59);
+    }();
 
 DateTime? _parseUntil(String? raw) {
   if (raw == null || raw.isEmpty) return null;
@@ -471,7 +483,7 @@ class _IcsDayCache {
     if (cached != null) return cached;
 
     final from = DateTime(day.year, day.month, day.day);
-    final to = from.add(const Duration(days: 1)).subtract(const Duration(milliseconds: 1));
+    final to = DateTime(day.year, day.month, day.day + 1).subtract(const Duration(milliseconds: 1));
 
     final simple = <IcsEvent>[];
     final recurring = <IcsEvent>[];
@@ -669,7 +681,7 @@ class _UserRangeCache {
         final key = DateTime(day.year, day.month, day.day).millisecondsSinceEpoch;
         _bucket[key] = dc.meetings;
       }
-      day = day.add(const Duration(days: 1));
+      day = DateTime(day.year, day.month, day.day + 1);
     }
   }
 }

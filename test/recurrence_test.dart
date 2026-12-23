@@ -105,4 +105,30 @@ void main() {
       });
     }
   });
+
+  test('a year with many old series is calculated quickly', () {
+    clearIcsDayCache();
+    IcsEvent series(int i, String rule) => IcsEvent(
+          start: DateTime(2019, 1, 1 + i, 9),
+          end: DateTime(2019, 1, 1 + i, 10),
+          summary: 'Serie $i',
+          allDay: false,
+          attendeeCount: 2,
+          uid: '$i',
+          rrule: rule,
+        );
+    final events = [
+      for (var i = 0; i < 100; i++) series(i, i.isEven ? 'FREQ=WEEKLY' : 'FREQ=DAILY'),
+      for (var i = 0; i < 20; i++) series(200 + i, 'FREQ=WEEKLY;COUNT=400'),
+    ];
+
+    final watch = Stopwatch()..start();
+    final perDay = [
+      for (var i = 0; i < 365; i++) buildDayCalendarCached(allEvents: events, day: DateTime(2026, 1, 1 + i)).meetings.length
+    ];
+    // 50 tägliche Serien plus die wöchentlichen des Wochentags
+    expect(perDay.every((n) => n >= 57 && n <= 62), isTrue, reason: '$perDay');
+    expect(watch.elapsed, lessThan(const Duration(seconds: 15)));
+    clearIcsDayCache();
+  }, timeout: const Timeout(Duration(seconds: 60)));
 }
