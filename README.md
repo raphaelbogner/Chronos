@@ -178,7 +178,7 @@ Unter Windows genügt **„Aus Outlook laden"**. Chronos liest dann die Termine 
 
 ### GitLab (optional)
 - **Base URL**, **PRIVATE-TOKEN**
-- **Projekt-IDs** (Komma/Whitespace getrennt)
+- **Projekte** aus einer Liste auswählen: alle, in denen du Mitglied bist, zuerst jene, an denen du im letzten Jahr gearbeitet hast. Andere Projekte lassen sich über ID oder Pfad (`gruppe/projekt`) hinzufügen
 - **Author E-Mail**(s) zum Filtern
 
 ### Meeting-Regeln

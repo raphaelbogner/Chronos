@@ -28,6 +28,7 @@ class SettingsModel {
   String gitlabBaseUrl; // https://gitlab.example.com
   String gitlabToken; // PRIVATE-TOKEN
   String gitlabProjectIds; // Komma-/Leerzeichen-getrennt: "123, 456"
+  Map<String, String> gitlabProjectNames; // Projekt-ID → Pfad, nur zur Anzeige
   String gitlabAuthorEmail; // optional: nur Commits dieser Mail
   int gitlabLookbackDays; // Lookback in Tagen, um „letztes Ticket“ vor dem Zeitraum zu finden
   bool noGitlabAccount; // Toggle: Kein GitLab Account vorhanden
@@ -104,6 +105,7 @@ class SettingsModel {
     this.gitlabBaseUrl = '',
     this.gitlabToken = '',
     this.gitlabProjectIds = '',
+    this.gitlabProjectNames = const {},
     this.gitlabAuthorEmail = '',
     this.gitlabLookbackDays = 30,
     this.noGitlabAccount = false,
@@ -120,6 +122,11 @@ class SettingsModel {
       .map((e) => e.trim().toLowerCase())
       .where((e) => e.isNotEmpty)
       .toList();
+
+  static List<String> parseProjectIds(String ids) =>
+      ids.split(RegExp(r'[,\s]+')).where((e) => e.isNotEmpty).toSet().toList();
+
+  List<String> get gitlabProjectIdList => parseProjectIds(gitlabProjectIds);
 
   void restoreDefaultNonMeetingHints() {
     nonMeetingHintsMultiline = defaultNonMeetingHintsMultiline;
@@ -148,6 +155,7 @@ class SettingsModel {
         'gitlabBaseUrl': gitlabBaseUrl,
         'gitlabToken': gitlabToken,
         'gitlabProjectIds': gitlabProjectIds,
+        'gitlabProjectNames': gitlabProjectNames,
         'gitlabAuthorEmail': gitlabAuthorEmail,
         'gitlabLookbackDays': gitlabLookbackDays,
         'noGitlabAccount': noGitlabAccount,
@@ -180,6 +188,9 @@ class SettingsModel {
         gitlabBaseUrl: (m['gitlabBaseUrl'] ?? '').toString(),
         gitlabToken: (m['gitlabToken'] ?? '').toString(),
         gitlabProjectIds: (m['gitlabProjectIds'] ?? '').toString(),
+        gitlabProjectNames: {
+          for (final e in ((m['gitlabProjectNames'] as Map?) ?? const {}).entries) e.key.toString(): e.value.toString(),
+        },
         gitlabAuthorEmail: (m['gitlabAuthorEmail'] ?? '').toString(),
         gitlabLookbackDays: () {
           final value = m['gitlabLookbackDays'];

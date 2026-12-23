@@ -7,10 +7,12 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/models.dart';
+import '../services/gitlab_api.dart';
 import '../services/title_replacement_service.dart';
 import '../state/app_state.dart';
 import 'issue_picker_dialog.dart';
 import 'message_dialog.dart';
+import 'project_picker_dialog.dart';
 
 Future<void> showSettingsDialog(BuildContext context) async {
   final s = context.read<AppState>().settings;
@@ -39,6 +41,7 @@ Future<void> showSettingsDialog(BuildContext context) async {
   final glBaseCtl = TextEditingController(text: s.gitlabBaseUrl);
   final glTokCtl = TextEditingController(text: s.gitlabToken);
   final glProjCtl = TextEditingController(text: s.gitlabProjectIds);
+  var glProjectNames = s.gitlabProjectNames;
   final glMailCtl = TextEditingController(text: s.gitlabAuthorEmail);
   bool noGitlab = s.noGitlabAccount;
 
@@ -180,6 +183,7 @@ Future<void> showSettingsDialog(BuildContext context) async {
                                 glBaseCtl.text = imported.gitlabBaseUrl;
                                 if (imported.gitlabToken.isNotEmpty) glTokCtl.text = imported.gitlabToken;
                                 glProjCtl.text = imported.gitlabProjectIds;
+                                glProjectNames = imported.gitlabProjectNames;
                                 glMailCtl.text = imported.gitlabAuthorEmail;
                                 noGitlab = imported.noGitlabAccount;
                                 
@@ -252,6 +256,7 @@ Future<void> showSettingsDialog(BuildContext context) async {
                                 csvColTimeCompensation: zaCtl.text.trim(),
                                 gitlabBaseUrl: glBaseCtl.text.trim(),
                                 gitlabProjectIds: glProjCtl.text.trim(),
+                                gitlabProjectNames: glProjectNames,
                                 gitlabAuthorEmail: glMailCtl.text.trim(),
                                 noGitlabAccount: noGitlab,
                                 nonMeetingHintsMultiline: [
@@ -922,39 +927,6 @@ Future<void> showSettingsDialog(BuildContext context) async {
                                         onChanged: (_) => markRebuild(setDlg),
                                       ),
                                       TextFormField(
-                                        decoration: const InputDecoration(
-                                            labelText: 'GitLab Projekt-IDs (Komma/Leerzeichen getrennt)'),
-                                        controller: glProjCtl,
-                                        onChanged: (_) => markRebuild(setDlg),
-                                      ),
-                                      Align(
-                                        alignment: Alignment.centerLeft,
-                                        child: TextButton.icon(
-                                          icon: const Icon(Icons.open_in_new),
-                                          label: const Text(
-                                              'Gitlab-Übersicht der Projekte öffnen (Auf ein Projekt klicken und dann über die drei Punkte oben rechts die ID kopieren)'),
-                                          onPressed: () async {
-                                            if (glBaseCtl.text.isNotEmpty) {
-                                              var url = glBaseCtl.text.trim();
-                                              if (url.endsWith('/')) url = url.substring(0, url.length - 1);
-                                              url = '$url/dashboard/projects';
-                                              final uri = Uri.parse(url);
-                                              if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
-                                                showMessageDialog(ctx, 
-                                                  'Link konnte nicht geöffnet werden',
-                                                  'Es wurde versucht "$url" zu öffnen',
-                                                );
-                                              }
-                                            } else {
-                                              showMessageDialog(ctx, 
-                                                'Link konnte nicht geöffnet werden',
-                                                'URL-Feld muss ausgefüllt sein.',
-                                              );
-                                            }
-                                          },
-                                        ),
-                                      ),
-                                      TextFormField(
                                         decoration: const InputDecoration(labelText: 'GitLab PRIVATE-TOKEN'),
                                         controller: glTokCtl,
                                         obscureText: true,
@@ -988,6 +960,35 @@ Future<void> showSettingsDialog(BuildContext context) async {
                                           },
                                         ),
                                       ),
+                                      ProjectSelection(
+                                        ids: SettingsModel.parseProjectIds(glProjCtl.text),
+                                        names: glProjectNames,
+                                        onRemove: (id) {
+                                          glProjCtl.text = (SettingsModel.parseProjectIds(glProjCtl.text)..remove(id))
+                                              .join(', ');
+                                          markRebuild(setDlg);
+                                        },
+                                        onPick: () async {
+                                          if (glBaseCtl.text.trim().isEmpty || glTokCtl.text.trim().isEmpty) {
+                                            showMessageDialog(ctx, 'Projekte auswählen',
+                                                'Trag zuerst die GitLab-URL und den Token ein.');
+                                            return;
+                                          }
+                                          final picked = await showProjectPicker(
+                                            ctx,
+                                            api: GitlabApi(
+                                              baseUrl: AppState.normalizeBaseUrl(glBaseCtl.text),
+                                              token: glTokCtl.text.trim(),
+                                            ),
+                                            selected: SettingsModel.parseProjectIds(glProjCtl.text),
+                                            names: glProjectNames,
+                                          );
+                                          if (picked == null) return;
+                                          glProjectNames = picked;
+                                          glProjCtl.text = picked.keys.join(', ');
+                                          markRebuild(setDlg);
+                                        },
+                                      ),
                                     ],
                                     if (!noGitlab)
                                     sectionTitle(ctx, 'Verbindung'),
@@ -1001,6 +1002,7 @@ Future<void> showSettingsDialog(BuildContext context) async {
                                               st.gitlabBaseUrl = glBaseCtl.text.trim().replaceAll(RegExp(r'/+$'), '');
                                               st.gitlabToken = glTokCtl.text.trim();
                                               st.gitlabProjectIds = glProjCtl.text.trim();
+                                              st.gitlabProjectNames = glProjectNames;
                                               st.gitlabAuthorEmail = glMailCtl.text.trim();
                                               st.noGitlabAccount = false; // Ensure we actually test
                                               
@@ -1343,6 +1345,7 @@ Future<void> showSettingsDialog(BuildContext context) async {
                               st.gitlabBaseUrl = glBaseCtl.text.trim().replaceAll(RegExp(r'/+$'), '');
                               st.gitlabToken = glTokCtl.text.trim();
                               st.gitlabProjectIds = glProjCtl.text.trim();
+                              st.gitlabProjectNames = glProjectNames;
                               st.gitlabAuthorEmail = glMailCtl.text.trim();
                               st.noGitlabAccount = noGitlab;
 

@@ -225,7 +225,7 @@ class AppState extends ChangeNotifier {
     await p.setString('themeMode', themeMode == ThemeMode.dark ? 'dark' : 'light');
   }
 
-  String _normalizeBaseUrl(String input) {
+  static String normalizeBaseUrl(String input) {
     var s = input.trim();
     if (s.isEmpty) return '';
     if (!s.toLowerCase().startsWith('http://') && !s.toLowerCase().startsWith('https://')) {
@@ -248,8 +248,8 @@ class AppState extends ChangeNotifier {
   }
 
   void _normalizeUrlsInSettings() {
-    settings.jiraBaseUrl = _normalizeBaseUrl(settings.jiraBaseUrl);
-    settings.gitlabBaseUrl = _normalizeBaseUrl(settings.gitlabBaseUrl);
+    settings.jiraBaseUrl = normalizeBaseUrl(settings.jiraBaseUrl);
+    settings.gitlabBaseUrl = normalizeBaseUrl(settings.gitlabBaseUrl);
   }
 
   // ---------- Konfig-Validierung ----------

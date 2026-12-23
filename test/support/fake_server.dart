@@ -16,6 +16,11 @@ class FakeServer {
   /// Commits, neueste zuerst wie bei GitLab
   List<Map<String, dynamic>> commits = [];
 
+  /// Projekte in GitLab: Mitglied bzw. selbst bearbeitet
+  List<Map<String, dynamic>> projects = [];
+  List<Map<String, dynamic>> contributed = [];
+  var refuseToken = false;
+
   /// Tickets, die die Jira-Suche schon kennt
   Set<String> searchable = {};
 
@@ -37,6 +42,12 @@ class FakeServer {
         final page = int.parse(req.uri.queryParameters['page']!);
         final size = int.parse(req.uri.queryParameters['per_page']!);
         body = commits.skip((page - 1) * size).take(size).toList();
+      } else if (path.endsWith('projects')) {
+        if (refuseToken) req.response.statusCode = 401;
+        final page = int.parse(req.uri.queryParameters['page']!);
+        final size = int.parse(req.uri.queryParameters['per_page']!);
+        final list = path.endsWith('/contributed_projects') ? contributed : projects;
+        body = list.skip((page - 1) * size).take(size).toList();
       } else if (path.endsWith('/myself')) {
         body = {'accountId': 'me'};
       } else if (path.endsWith('/search/jql')) {

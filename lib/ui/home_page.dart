@@ -1376,8 +1376,7 @@ class _HomePageState extends State<HomePage> {
 
       if (!s.noGitlabAccount && s.gitlabBaseUrl.isNotEmpty && s.gitlabToken.isNotEmpty && s.gitlabProjectIds.isNotEmpty) {
         final api = GitlabApi(baseUrl: s.gitlabBaseUrl, token: s.gitlabToken);
-        final ids =
-            s.gitlabProjectIds.split(RegExp(r'[,\s]+')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+        final ids = s.gitlabProjectIdList;
 
         final allFetched = <GitlabCommit>[];
         final perProject = <String, int>{};
@@ -1394,7 +1393,7 @@ class _HomePageState extends State<HomePage> {
               authorEmail: null, // clientseitig filtern
             );
           } catch (e) {
-            warnings.add('GitLab-Projekt $id konnte nicht geladen werden ($e). '
+            warnings.add('GitLab-Projekt ${s.gitlabProjectNames[id] ?? id} konnte nicht geladen werden ($e). '
                 'Arbeitszeit kann dadurch auf dem falschen Ticket landen.');
             return;
           }
@@ -1407,7 +1406,7 @@ class _HomePageState extends State<HomePage> {
 
         _log += 'GitLab-Commits geladen: $totalFetched\n';
         for (final id in ids) {
-          _log += '  • Projekt $id: ${perProject[id] ?? 0}\n';
+          _log += '  • Projekt ${s.gitlabProjectNames[id] ?? id}: ${perProject[id] ?? 0}\n';
         }
 
         final before = state.gitlabCommits.length;
