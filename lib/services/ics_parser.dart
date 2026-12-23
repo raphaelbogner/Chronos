@@ -3,18 +3,35 @@ import 'dart:convert';
 
 import 'package:chronos/logic/recurrence_rule.dart';
 import 'package:chronos/models/models.dart';
+import 'package:flutter/foundation.dart';
 
 // =======================================================
 //                Configurable Non-Meeting Hints
 // =======================================================
 List<String> _nonMeetingHints = SettingsModel.defaultNonMeetingHintsList;
 
+/// Titel (klein geschrieben), die trotz Keyword als Meeting zählen
+Set<String> _alwaysMeetings = {};
+
 // Version-Token für Cache-Invalidierung
 int _hintsVersionGlobal = 0;
 
 /// Von außen aufrufbar: setzt Hints und invalidiert interne Caches.
+/// So beginnen Einträge der Keyword-Liste, die einen ganzen Titel nennen, der
+/// immer als Meeting zählt.
+const alwaysMeetingPrefix = '!';
+
 void setNonMeetingHints(List<String> hints) {
-  _nonMeetingHints = hints.map((e) => e.trim().toLowerCase()).where((e) => e.isNotEmpty).toList(growable: false);
+  final all = hints.map((e) => e.trim().toLowerCase()).where((e) => e.isNotEmpty).toList();
+  final keywords = all.where((e) => !e.startsWith(alwaysMeetingPrefix)).toList(growable: false);
+  final always = {
+    for (final e in all)
+      if (e.startsWith(alwaysMeetingPrefix)) e.substring(alwaysMeetingPrefix.length).trim(),
+  };
+  // Neu gelesen wird der Kalender nur, wenn sich etwas geändert hat
+  if (listEquals(keywords, _nonMeetingHints) && setEquals(always, _alwaysMeetings)) return;
+  _nonMeetingHints = keywords;
+  _alwaysMeetings = always;
   _hintsVersionGlobal++; // Caches merken Änderung
   _dayCache.onHintsChanged(); // Day-Cache leeren
   _fastCache.onHintsChanged(); // Range-Cache leeren
@@ -451,12 +468,12 @@ IcsParseResult parseIcs(String content, {String selfEmail = ''}) {
 // =======================================================
 
 class DayCalendar {
-  DayCalendar({required this.meetings, required this.dayOff, this.skippedByKeyword = const {}});
+  DayCalendar({required this.meetings, required this.dayOff, this.skippedByKeyword = const []});
   final List<IcsEvent> meetings;
   final bool dayOff;
 
-  /// Titel, die nur wegen eines Non-Meeting-Keywords nicht zählen → Keyword
-  final Map<String, String> skippedByKeyword;
+  /// Termine, die nur wegen eines Non-Meeting-Keywords nicht zählen
+  final List<({IcsEvent event, String keyword})> skippedByKeyword;
 }
 
 class _IcsDayCache {
@@ -518,7 +535,7 @@ class _IcsDayCache {
 
     final hasDayOff = candidates.any(_isAllDayDayOff);
 
-    final skippedByKeyword = <String, String>{};
+    final skippedByKeyword = <({IcsEvent event, String keyword})>[];
 
     final meetings = candidates.where((e) {
       // Alles was sehr wahrscheinlich storniert / abgelehnt ist, fliegt raus
@@ -544,9 +561,9 @@ class _IcsDayCache {
 
       final title = e.summary.trim().toLowerCase();
       if (title.isEmpty) return false;
-      final keyword = _nonMeetingHints.where(title.contains).firstOrNull;
+      final keyword = _alwaysMeetings.contains(title) ? null : _nonMeetingHints.where(title.contains).firstOrNull;
       if (keyword != null) {
-        skippedByKeyword[e.summary.trim()] = keyword;
+        skippedByKeyword.add((event: e, keyword: keyword));
         return false;
       }
 

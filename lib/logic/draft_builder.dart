@@ -22,6 +22,10 @@ class DraftBuilder {
   final Map<String, String> titleChoices;
   final void Function(String) log;
 
+  /// Termine während der Arbeitszeit, die wegen eines Keywords nicht als Meeting
+  /// zählen. [DraftLog.question] nennt das Keyword.
+  final List<DraftLog> skipped = [];
+
   List<DraftLog> buildDay(DateTime day) {
     if (commits.isNotEmpty) _logCommits(day);
 
@@ -51,47 +55,23 @@ class DraftBuilder {
       final events = eventsRaw.where((e) => !e.isLikelyCancelledOrDeclined).toList();
 
       final calendar = buildDayCalendarCached(allEvents: state.icsEvents, day: day);
-      calendar.skippedByKeyword.forEach((title, keyword) {
+      for (final (:event, :keyword) in calendar.skippedByKeyword) {
         log(
-          '  (Info) ${DateFormat('dd.MM.').format(day)}: „$title" zählt nicht als Meeting '
+          '  (Info) ${DateFormat('dd.MM.').format(day)}: „${event.summary.trim()}" zählt nicht als Meeting '
           '(Keyword „$keyword").\n',
         );
-      });
+        skipped.addAll(_meetingDrafts(event, workWindows).map((d) => d..question = 'Keyword „$keyword"'));
+      }
 
       // Optionales Logging – hilft beim Debuggen
-      final skipped = eventsRaw.length - events.length;
-      if (skipped > 0) {
-        log('  (Info) $skipped Meeting(s) wegen Absage/Ablehnung ignoriert.\n');
+      final ignored = eventsRaw.length - events.length;
+      if (ignored > 0) {
+        log('  (Info) $ignored Meeting(s) wegen Absage/Ablehnung ignoriert.\n');
       }
 
       for (final e in events) {
         meetingCutters.add(WorkWindow(e.start, e.end));
-
-        final titleText = e.summary.trim();
-        final issueKeyForMeeting = state.resolveMeetingIssueKeyForTitle(titleText);
-
-        for (final w in workWindows) {
-          final s1 = e.start.isAfter(w.start) ? e.start : w.start;
-          final e1 = e.end.isBefore(w.end) ? e.end : w.end;
-          if (e1.isAfter(s1)) {
-            String noteFor(String title) => 'Meeting ${title.isEmpty ? '' : '– $title'}';
-            final noteText = noteFor(titleText);
-            final suggestions = TitleReplacementService.suggestionsFor(titleText, state.settings.titleReplacementRules);
-            final chosen = titleChoices[noteText];
-
-            meetingDrafts.add(
-              DraftLog(
-                start: s1,
-                end: e1,
-                issueKey: issueKeyForMeeting,
-                note: suggestions.isEmpty ? noteText : chosen ?? noteText,
-                originalNote: suggestions.isEmpty ? null : noteText,
-                titleSuggestions: suggestions.map(noteFor).toList(),
-                titleDecided: chosen != null,
-              ),
-            );
-          }
-        }
+        meetingDrafts.addAll(_meetingDrafts(e, workWindows));
       }
 
       // Überlappungen innerhalb der Meetings auflösen
@@ -253,6 +233,31 @@ class DraftBuilder {
     );
 
     return dayDrafts;
+  }
+
+  /// Der Termin, geschnitten auf die Arbeitszeit.
+  List<DraftLog> _meetingDrafts(IcsEvent event, List<WorkWindow> workWindows) {
+    final title = event.summary.trim();
+    String noteFor(String title) => 'Meeting ${title.isEmpty ? '' : '– $title'}';
+    final note = noteFor(title);
+    final suggestions = TitleReplacementService.suggestionsFor(title, state.settings.titleReplacementRules);
+    final chosen = suggestions.isEmpty ? null : titleChoices[note];
+    final issueKey = state.resolveMeetingIssueKeyForTitle(title);
+
+    return [
+      for (final w in workWindows)
+        if (event.start.isBefore(w.end) && event.end.isAfter(w.start))
+          DraftLog(
+            start: event.start.isAfter(w.start) ? event.start : w.start,
+            end: event.end.isBefore(w.end) ? event.end : w.end,
+            issueKey: issueKey,
+            note: chosen ?? note,
+            meetingTitle: title,
+            originalNote: suggestions.isEmpty ? null : note,
+            titleSuggestions: suggestions.map(noteFor).toList(),
+            titleDecided: chosen != null,
+          ),
+    ];
   }
 
   List<DraftLog> _assignRest(List<WorkWindow> pieces) {

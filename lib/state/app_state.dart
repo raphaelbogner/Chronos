@@ -9,6 +9,7 @@ import '../logic/ticket_parser.dart';
 import '../logic/worklog_builder.dart';
 import '../models/models.dart';
 import '../services/delete_mode_service.dart';
+import '../services/draft_store.dart';
 import '../services/gitlab_api.dart';
 import '../services/ics_parser.dart';
 import '../services/jira_api.dart';
@@ -17,6 +18,11 @@ import '../services/token_protection.dart';
 
 /// Einstellungen, geladene Daten und Verbindungsstatus.
 class AppState extends ChangeNotifier {
+  AppState({this.draftStore});
+
+  /// Ablage für den Zwischenstand, `null` = nicht speichern
+  final DraftStore? draftStore;
+
   SettingsModel settings = SettingsModel();
   List<TimetacRow> timetac = [];
   List<IcsEvent> icsEvents = [];
@@ -101,6 +107,7 @@ class AppState extends ChangeNotifier {
     }
     _normalizeUrlsInSettings();
     setNonMeetingHints(settings.nonMeetingHintsList);
+    _loadSavedPlan();
 
     final tm = p.getString('themeMode');
     if (tm == 'dark') themeMode = ThemeMode.dark;
@@ -404,7 +411,57 @@ class AppState extends ChangeNotifier {
     return out;
   }
 
-  // In dieser Sitzung gebucht (siehe refreshDuplicateState)
+  Map<String, dynamic>? _savedPlan;
+
+  /// Der gespeicherte Zwischenstand, nur beim ersten Aufruf nach dem Laden.
+  Map<String, dynamic>? takeSavedPlan() {
+    final plan = _savedPlan;
+    _savedPlan = null;
+    return plan;
+  }
+
+  void _loadSavedPlan() {
+    final data = draftStore?.read();
+    // Mit einem anderen Jira-Konto passt nichts davon mehr
+    if (data == null || data['account'] != _jiraAccountLabel) return;
+    try {
+      final existing = [
+        for (final w in data['existing'] as List)
+          JiraWorklog.fromJson(w as Map<String, dynamic>, accountId: jiraAccountId ?? ''),
+      ];
+      final booked = [
+        for (final b in data['booked'] as List)
+          (issueKey: b['issueKey'] as String, start: DateTime.parse(b['start'] as String)),
+      ];
+      _savedPlan = {...data['plan'] as Map<String, dynamic>, 'savedAt': data['savedAt']};
+      _existingWorklogs = existing;
+      _booked.addAll(booked);
+    } catch (_) {
+      _savedPlan = null; // aus einer anderen Version oder beschädigt
+    }
+  }
+
+  String get _jiraAccountLabel => '${Uri.tryParse(settings.jiraBaseUrl)?.host} ${settings.jiraEmail.trim().toLowerCase()}';
+
+  /// Speichert den Zwischenstand samt den bekannten Buchungen. `null` = es gibt
+  /// nichts mehr zu tun, dann wird er gelöscht.
+  void savePlan(Map<String, dynamic>? plan) {
+    if (plan == null) {
+      draftStore?.delete();
+      return;
+    }
+    draftStore?.write({
+      'account': _jiraAccountLabel,
+      'savedAt': DateTime.now().toIso8601String(),
+      'plan': plan,
+      'existing': _existingWorklogs,
+      'booked': [
+        for (final b in _booked) {'issueKey': b.issueKey, 'start': b.start.toIso8601String()},
+      ],
+    });
+  }
+
+  // Zuletzt gebucht (siehe refreshDuplicateState)
   final List<({String issueKey, DateTime start})> _booked = [];
 
   /// Lädt die vorhandenen Worklogs aus Jira und markiert Duplikate/Überlappungen.
@@ -476,8 +533,32 @@ class AppState extends ChangeNotifier {
     ];
   }
 
+  /// Merkt sich die Tickets von Meetings (Titel → Ticket) als Regeln.
+  Future<void> rememberMeetingTickets(Map<String, String> tickets) {
+    settings.meetingRules = [
+      for (final rule in settings.meetingRules)
+        if (!tickets.keys.any(rule.isExactlyFor)) rule,
+      for (final MapEntry(key: title, value: ticket) in tickets.entries)
+        MeetingRule(pattern: '"$title"', issueKey: ticket),
+    ];
+    return savePrefs();
+  }
+
+  /// Merkt sich Titel, die trotz eines Non-Meeting-Keywords Meetings sind.
+  Future<void> alwaysCountAsMeeting(Iterable<String> titles) {
+    settings.nonMeetingHintsMultiline = [
+      ...settings.nonMeetingHintsList,
+      for (final title in titles) '$alwaysMeetingPrefix$title',
+    ].join('\n');
+    return savePrefs();
+  }
+
   /// Gibt für einen Meeting-Titel das passende Jira-Ticket zurück.
   String resolveMeetingIssueKeyForTitle(String title) {
+    // Eine Regel für genau diesen Titel ist die bewussteste Angabe
+    final exact = settings.meetingRules.where((r) => r.isExactlyFor(title) && r.issueKey.trim().isNotEmpty);
+    if (exact.isNotEmpty) return exact.first.issueKey.trim();
+
     // Ein Ticket am Titelanfang hat Vorrang: "PROJ-123: ...", "[PROJ-123] ..."
     final ticket = ticketFromMeetingTitle(title, projectKeys: jiraProjectKeys);
     if (ticket != null) return ticket;

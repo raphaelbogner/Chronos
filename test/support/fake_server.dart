@@ -19,6 +19,13 @@ class FakeServer {
   /// Tickets, die die Jira-Suche schon kennt
   Set<String> searchable = {};
 
+  /// Tickets, die an jedem Tag in Jira bearbeitet wurden
+  Set<String> touched = {};
+
+  /// Lehnt Buchungen ohne Mail an die Beobachter ab
+  var refuseMuting = false;
+  var mailedBookings = 0;
+
   int get bookings => worklogs.values.fold(0, (sum, l) => sum + l.length);
 
   Future<void> start() async {
@@ -33,19 +40,33 @@ class FakeServer {
       } else if (path.endsWith('/myself')) {
         body = {'accountId': 'me'};
       } else if (path.endsWith('/search/jql')) {
+        final jql = req.uri.queryParameters['jql']!;
+        final Iterable<String> found = jql.startsWith('key in (')
+            ? jql.substring(8, jql.length - 1).split(',')
+            : jql.contains('updatedBy')
+                ? touched
+                : searchable;
         body = {
           'issues': [
-            for (final key in searchable) {'key': key}
+            for (final key in found)
+              {
+                'key': key,
+                'fields': {'summary': 'Titel $key'}
+              }
           ]
         };
       } else if (path.endsWith('/worklog')) {
         final key = req.uri.pathSegments[req.uri.pathSegments.length - 2];
         final logs = worklogs.putIfAbsent(key, () => []);
-        if (req.method == 'POST' && limitEvery != null && ++_posts % limitEvery! == 0) {
+        final muted = req.uri.queryParameters['notifyUsers'] == 'false';
+        if (req.method == 'POST' && muted && refuseMuting) {
+          req.response.statusCode = 403;
+        } else if (req.method == 'POST' && limitEvery != null && ++_posts % limitEvery! == 0) {
           rejected++;
           req.response.statusCode = 429;
           req.response.headers.set(HttpHeaders.retryAfterHeader, '1');
         } else if (req.method == 'POST') {
+          if (!muted) mailedBookings++;
           final sent = jsonDecode(await utf8.decodeStream(req)) as Map<String, dynamic>;
           logs.add({
             ...sent,

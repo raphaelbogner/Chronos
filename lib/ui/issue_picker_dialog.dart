@@ -7,12 +7,15 @@ import '../services/jira_api.dart';
 import '../state/app_state.dart';
 
 /// Jira-Ticket über Key oder Titel suchen. `null` = abgebrochen.
+///
+/// [suggestions] (Ticket → Titel) lassen sich ohne Suche direkt anklicken.
 Future<String?> showIssuePicker(
   BuildContext context, {
   required String originalKey,
   String? currentKey,
   String title = 'Jira Ticket wählen',
   bool showOriginalHint = true,
+  Map<String, String> suggestions = const {},
 }) async {
   final txtCtl = TextEditingController(text: currentKey ?? originalKey);
   List<JiraIssueLight> results = [];
@@ -75,6 +78,27 @@ Future<String?> showIssuePicker(
                         ],
                       ),
                     ),
+                  if (suggestions.isNotEmpty) ...[
+                    const Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text('Um diesen Tag in Jira bearbeitet:'),
+                    ),
+                    const SizedBox(height: 4),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        children: [
+                          for (final MapEntry(key: ticket, value: summary) in suggestions.entries.take(8))
+                            ActionChip(
+                              label: Text('$ticket $summary'.trim(), overflow: TextOverflow.ellipsis),
+                              onPressed: () => Navigator.of(ctx).pop(ticket),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 8),
                   TextField(
                     controller: txtCtl,

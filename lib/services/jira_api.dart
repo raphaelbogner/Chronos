@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:intl/intl.dart';
+
 import 'request_limits.dart';
 
 /// Jira hat eine Anfrage mit einem Fehlerstatus beantwortet.
@@ -115,7 +117,9 @@ class JiraApi {
   ///
   /// Wirft [JiraRequestException], wenn Jira nicht (vollständig) antwortet: Eine
   /// leere Liste würde sonst wie „nichts gebucht" aussehen.
-  Future<List<String>> searchJql(String jql, {int pageSize = 100}) async {
+  ///
+  /// Mit [limit] endet die Suche nach so vielen Treffern.
+  Future<List<String>> searchJql(String jql, {int? limit}) async {
     if (baseUrl.isEmpty || email.isEmpty || apiToken.isEmpty) return const [];
 
     final keys = <String>[];
@@ -125,7 +129,7 @@ class JiraApi {
       final uri = Uri.parse('$_base/rest/api/3/search/jql').replace(queryParameters: {
         'jql': jql,
         'fields': 'key',
-        'maxResults': '$pageSize',
+        'maxResults': '${limit ?? 100}',
         if (pageToken != null) 'nextPageToken': pageToken,
       });
       final res = await _get(uri);
@@ -137,8 +141,17 @@ class JiraApi {
         if (key.isNotEmpty) keys.add(key);
       }
       pageToken = json['nextPageToken'] as String?;
-    } while (pageToken != null && pageToken.isNotEmpty);
+    } while (pageToken != null && pageToken.isNotEmpty && (limit == null || keys.length < limit));
     return keys;
+  }
+
+  /// Tickets, die [accountId] an diesem Tag angelegt, geändert oder kommentiert
+  /// hat. Jira rechnet nur in ganzen Tagen, der Folgetag kann mit dabei sein.
+  Future<List<String>> fetchTicketsTouchedOn(DateTime day, String accountId) {
+    final fmt = DateFormat('yyyy-MM-dd');
+    final from = fmt.format(day);
+    final to = fmt.format(DateTime(day.year, day.month, day.day + 1));
+    return searchJql('issuekey IN updatedBy("$accountId", "$from", "$to") ORDER BY updated DESC', limit: 8);
   }
 
   /// Die Kürzel aller sichtbaren Jira-Projekte (z.B. `ABC`), in Großbuchstaben.

@@ -4,6 +4,7 @@ import 'package:intl/date_symbol_data_local.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
+import 'services/draft_store.dart';
 import 'state/app_state.dart';
 import 'ui/home_page.dart';
 
@@ -19,7 +20,7 @@ class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ChangeNotifierProvider(
-      create: (_) => AppState()..loadPrefs(),
+      create: (_) => AppState(draftStore: DraftStore.forCurrentUser())..loadPrefs(),
       child: Builder(
         builder: (context) {
           final app = context.watch<AppState>();

@@ -30,11 +30,18 @@ Ein kompaktes Flutter-Tool, das **Arbeitszeiten aus Timetac (CSV)** mit **Outloo
 
 ### Worklog-Generierung
 
-- **Ablauf**: Daten laden (auch ein ganzes Jahr) → **Berechnen** → Monat wählen → Unklares prüfen → **Buchen**
+- **Ablauf**: Daten laden (auch ein ganzes Jahr) → **Berechnen** → **Durcharbeiten** → Monat wählen → **Buchen**
   - Karten je Monat und Tag zeigen, was offen, zu prüfen oder schon gebucht ist
   - Der gewählte Monat, die Woche oder der Tag wird gezeigt und gebucht, vorausgewählt ist der erste offene Monat
   - Das Buchen lässt sich anhalten und später fortsetzen, schon Gebuchtes wird übersprungen
   - Zu prüfen sind geratene Tickets (kein Commit an dem Tag), Titelvorschläge und Zeiten, die in Jira nur teilweise gebucht sind
+- **Durcharbeiten**: eigenes Fenster, in dem gleichartige Einträge zusammenstehen, auch für das ganze Jahr
+  - **Meetings** nach Titel: Ticket für alle Termine auf einmal ändern und als Regel merken
+  - **Arbeit** nach Ticket: geratene Tickets gesammelt bestätigen oder ändern
+  - **Kein Meeting?**: Termine, die ein Keyword aussortiert hat, mit einem Klick doch als Meeting zählen
+  - Für Tage ohne Commits schlägt Chronos Tickets vor, die du um diesen Tag in Jira bearbeitet hast
+- **Zwischenstand**: Was noch nicht gebucht ist, bleibt samt Änderungen auch nach einem Neustart erhalten
+- **Keine Jira-Mails**: Beobachter der Tickets werden über Buchungen nicht benachrichtigt, sofern Jira das zulässt
 - **Meeting-Ticket** und **Fallback-Ticket** definierbar
 - **Ticket-Picker** in der Worklog-Vorschau: Ticket pro Zeile wechseln via Suche nach Key oder Titel
 - **Bezahlte Nichtarbeitszeit** (Arzttermine) wird erkannt und als Info angezeigt, aber nicht gebucht
@@ -56,6 +63,7 @@ Ein kompaktes Flutter-Tool, das **Arbeitszeiten aus Timetac (CSV)** mit **Outloo
 - Regeln in den Settings konfigurierbar: `Pattern → Ticket-Key`
 - Beispiel: `Daily` → `SCRUM-1`, `1:1` → `MGMT-5`
 - Pattern-Matching ist case-insensitive
+- In Anführungszeichen (`"Daily"`) gilt eine Regel nur für genau diesen Titel und hat Vorrang
 
 ### Titel-Ersetzungsregeln
 
@@ -75,6 +83,7 @@ Ein kompaktes Flutter-Tool, das **Arbeitszeiten aus Timetac (CSV)** mit **Outloo
 ### Zeitvergleich
 
 - **Timetac ↔ Jira Abgleich**: Vergleicht gebuchte Jira-Zeiten mit Timetac-Daten
+- Nach dem Berechnen gilt er für den gewählten Monat, die Woche oder den Tag
 - Erkennt Differenzen bei:
   - Arbeitsbeginn / Arbeitsende
   - Pausenzeiten
@@ -115,8 +124,8 @@ flutter run -d windows   # oder macos / linux
 2. **Kalender laden** → „Aus Outlook laden" (oder „Outlook .ics laden")  
 3. **Zeitraum wählen**  
 4. In **Einstellungen** Meeting- & Fallback-Ticket setzen und speichern  
-5. **Berechnen** → Vorschau prüfen  
-6. Optional: **Ticket-Picker** benutzen, um Tickets pro Zeile zu ändern  
+5. **Berechnen**  
+6. **Durcharbeiten** → Meetings und Tickets gesammelt prüfen, einzelne Zeilen über den **Ticket-Picker** ändern  
 7. **Buchen (Jira)**
 
 ---
@@ -165,7 +174,7 @@ Unter Windows genügt **„Aus Outlook laden"**. Chronos liest dann die Termine 
 ### Timetac (CSV)
 - **Delimiter** (`;`), **Header vorhanden** ✓/✗
 - Spalten: Beschreibung, Datum, Beginn, Ende, Dauer, Gesamtpause, Pausen-Ranges
-- **Nicht-Meeting-Hinweise**: Editierbare Liste (homeoffice, focus, reise, etc.)
+- **Nicht-Meeting-Hinweise**: Editierbare Liste (homeoffice, focus, reise, etc.). Mit `!` am Anfang zählt ein Termin mit genau diesem Titel trotzdem als Meeting
 
 ### GitLab (optional)
 - **Base URL**, **PRIVATE-TOKEN**
@@ -198,6 +207,7 @@ Unter Windows genügt **„Aus Outlook laden"**. Chronos liest dann die Termine 
 - CSV/ICS/Commits/Summaries bleiben **lokal**
 - Für Jira-Buchung werden nur notwendige Felder übertragen
 - GitLab/Jira-Tokens liegen lokal; unter Windows verschlüsselt für das angemeldete Benutzerkonto
+- Der Zwischenstand (mit Meeting-Titeln) liegt ebenfalls lokal, unter Windows verschlüsselt, und wird gelöscht, sobald alles gebucht ist
 - Der Einstellungs-Export enthält keine Tokens
 
 ---

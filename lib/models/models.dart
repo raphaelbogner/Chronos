@@ -267,8 +267,11 @@ class MeetingRule {
     required this.issueKey,
   });
 
-  String pattern; // z. B. "1:1", "Code Review"
+  String pattern; // z. B. 1:1 oder Code Review, in Anführungszeichen nur der ganze Titel
   String issueKey; // z. B. "MGMT-123"
+
+  /// Ob die Regel in Anführungszeichen genau diesen Titel nennt.
+  bool isExactlyFor(String title) => pattern.trim().toLowerCase() == '"${title.trim().toLowerCase()}"';
 
   factory MeetingRule.fromJson(Map<String, dynamic> json) => MeetingRule(
         pattern: (json['pattern'] ?? '') as String,

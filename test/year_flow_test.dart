@@ -12,6 +12,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/fake_server.dart';
+import 'support/test_app_state.dart';
 
 /// Ein ganzes Jahr von der Berechnung bis zum Buchen eines Monats.
 void main() {
@@ -30,7 +31,7 @@ void main() {
     DateTime at(DateTime d, int h, [int m = 0]) => DateTime(d.year, d.month, d.day, h, m);
 
     final server = FakeServer();
-    final state = AppState();
+    final AppState state = TestAppState();
     await tester.runAsync(() async {
       await server.start();
       final url = 'http://127.0.0.1:${server.server.port}';
@@ -106,6 +107,20 @@ void main() {
     expect(find.text('02.03.2026'), findsOneWidget);
     expect(find.byType(DraftLogTile), findsAtLeastNWidgets(4)); // Arbeit, Daily, Arbeit, Arbeit
 
+    // Vergleichen betrifft denselben Monat, Durcharbeiten geht für das ganze Jahr
+    expect(find.text('Zeiten vergleichen: März 2026'), findsOneWidget);
+    server.searchable = {'OLD-1', 'TEAM-1'};
+    final dailies = workdays.where((d) => d.month > 2 && d.month != 7).length;
+    await tester.tap(find.text('Durcharbeiten'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('$dailies ×'), findsOneWidget);
+    await tester.tap(find.text('Ticket ändern'));
+    await settle(() => find.widgetWithText(ListTile, 'TEAM-1').evaluate().isNotEmpty);
+    await tester.tap(find.widgetWithText(ListTile, 'TEAM-1'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Fertig'));
+    await tester.pumpAndSettle();
+
     await tester.tap(find.text('Buchen: März 2026'));
     await settle(() => find.text('Buchen erfolgreich').evaluate().isNotEmpty);
     await tester.tap(find.text('OK').last);
@@ -117,6 +132,7 @@ void main() {
     expect(booked(), hasLength(4 * march)); // auch die Tage, die nie sichtbar waren
     expect(booked().every((w) => (w['started'] as String).startsWith('2026-03-')), isTrue);
     expect(server.worklogs['DEV-30'], hasLength(2 * march)); // bis 11 Uhr, um das Daily herum
+    expect(server.worklogs['TEAM-1'], hasLength(march));
     expect(find.text('gebucht'), findsAtLeastNWidgets(3));
 
     // Alles auf einmal geht auch, aber nur nach Rückfrage

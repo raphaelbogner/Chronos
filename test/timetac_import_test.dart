@@ -78,6 +78,10 @@ void main() {
       day: DateTime(2026, 5, 4),
     );
     expect(day.meetings, isEmpty);
-    expect(day.skippedByKeyword, {'Neue Preise': 'reise'});
+    final skipped = day.skippedByKeyword.single;
+    expect((skipped.event.summary, skipped.keyword), ('Neue Preise', 'reise'));
+
+    setNonMeetingHints(['reise', '!neue preise']);
+    expect(getNonMeetingHints(), ['reise']);
   });
 }

@@ -31,6 +31,22 @@ class JiraWorklog {
   final String comment;
 
   DateTime get end => started.add(timeSpent);
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'issueKey': issueKey,
+        'started': started.toIso8601String(),
+        'seconds': timeSpent.inSeconds,
+      };
+
+  /// Gegenstück zu [toJson], nur für eigene Worklogs
+  factory JiraWorklog.fromJson(Map<String, dynamic> m, {required String accountId}) => JiraWorklog(
+        id: m['id'] as String,
+        issueKey: m['issueKey'] as String,
+        authorAccountId: accountId,
+        started: DateTime.parse(m['started'] as String),
+        timeSpent: Duration(seconds: m['seconds'] as int),
+      );
 }
 
 class JiraWorklogApi {
@@ -111,6 +127,22 @@ class JiraWorklogApi {
     return DateTime.parse(value).toLocal();
   }
 
+  // Ob Jira beim Schreiben das Abschalten der Mails annimmt
+  var _canMute = true;
+
+  /// Legt an, ändert oder löscht, ohne dass Beobachter des Tickets eine Mail
+  /// bekommen. Lehnt Jira das ab, geht es wie üblich mit Mail.
+  Future<({int status, String body})> _write(String method, Uri uri, {Object? body}) async {
+    if (_canMute) {
+      final res = await _send(method, uri.replace(queryParameters: {'notifyUsers': 'false'}), body: body);
+      // Nur bei diesen Antworten wurde sicher nichts gespeichert
+      if (res.status != 400 && res.status != 403) return res;
+    }
+    final res = await _send(method, uri, body: body);
+    if (_isOk(res.status)) _canMute = false;
+    return res;
+  }
+
   /// Sendet eine Anfrage und wartet ab, falls Jira gerade zu viele bekommt.
   Future<({int status, String body})> _send(String method, Uri uri, {Object? body}) async {
     for (var attempt = 0;; attempt++) {
@@ -153,7 +185,7 @@ class JiraWorklogApi {
     };
 
     try {
-      final res = await _send('POST', uri, body: body);
+      final res = await _write('POST', uri, body: body);
       return JiraWorklogResponse(ok: _isOk(res.status), body: res.body.isEmpty ? null : res.body);
     } catch (e) {
       return JiraWorklogResponse(ok: false, body: '$e');
@@ -167,7 +199,7 @@ class JiraWorklogApi {
     final uri = Uri.parse('$_base/rest/api/3/issue/${Uri.encodeComponent(issueKeyOrId)}/worklog/${Uri.encodeComponent(worklogId)}');
 
     try {
-      return _isOk((await _send('DELETE', uri)).status);
+      return _isOk((await _write('DELETE', uri)).status);
     } catch (_) {
       return false;
     }
@@ -193,7 +225,7 @@ class JiraWorklogApi {
     }
 
     try {
-      final res = await _send('PUT', uri, body: body);
+      final res = await _write('PUT', uri, body: body);
       return JiraWorklogResponse(ok: _isOk(res.status), body: res.body.isEmpty ? null : res.body);
     } catch (e) {
       return JiraWorklogResponse(ok: false, body: '$e');

@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +14,7 @@ import '../logic/draft_editing.dart';
 import '../logic/period_filter.dart';
 import '../logic/ticket_parser.dart';
 import '../logic/worklog_builder.dart';
+import '../logic/worklog_plan.dart';
 import '../models/models.dart';
 import '../services/csv_parser.dart';
 import '../services/delete_mode_service.dart';
@@ -36,6 +39,7 @@ import 'delete_mode_screen.dart';
 import 'issue_picker_dialog.dart';
 import 'message_dialog.dart';
 import 'preview_utils.dart';
+import 'review_dialog.dart';
 import 'settings_dialog.dart';
 import 'update_dialog.dart';
 
@@ -49,36 +53,13 @@ class _HomePageState extends State<HomePage> {
   bool _busy = false;
   String? _busyText; // was gerade passiert
   String _log = '';
-  List<DraftLog> _drafts = [];
-  List<DraftLog> _originalDrafts = []; // Backup for reset
-  Map<String, String> _jiraSummaryCache = {};
+  final WorklogPlan _plan = WorklogPlan();
+  List<DraftLog> get _drafts => _plan.drafts;
+  Timer? _saveTimer;
+  late final AppLifecycleListener _lifecycle;
   int _tabIndex = 1;
 
   bool _shownGitlabWarning = false;
-  final Map<String, String> _issueOverrides = {}; // draftKey -> newKey
-  String _draftKey(DraftLog d) => '${d.start.millisecondsSinceEpoch}-${d.end.millisecondsSinceEpoch}-${d.issueKey}';
-
-  /// Merkt sich die Ticketwahl für einen Eintrag. Der Schlüssel enthält das
-  /// ursprünglich berechnete Ticket, auch wenn mehrfach gewechselt wird.
-  void _setIssueOverride(DraftLog d, String newKey) {
-    final currentId = _draftKey(d);
-    final timePrefix = currentId.substring(0, currentId.length - d.issueKey.length);
-    final originId = _issueOverrides.entries
-        .firstWhere(
-          (e) => e.key.startsWith(timePrefix) && e.value == d.issueKey,
-          orElse: () => MapEntry(currentId, d.issueKey),
-        )
-        .key;
-
-    if (originId == '$timePrefix$newKey') {
-      _issueOverrides.remove(originId); // zurück zum ursprünglichen Ticket
-    } else {
-      _issueOverrides[originId] = newKey;
-    }
-    d.issueKey = newKey;
-    d.isManuallyModified = true;
-    d.question = null;
-  }
 
   PeriodFilter _chosenPeriod = const PeriodFilter();
 
@@ -88,15 +69,17 @@ class _HomePageState extends State<HomePage> {
       _drafts.any((d) => _chosenPeriod.contains(d.start)) ? _chosenPeriod : PeriodFilter.startFor(_drafts);
   bool _onlyToCheck = false;
 
-  /// Bestätigte Meeting-Titel (Original → Auswahl), gelten auch beim nächsten Berechnen
-  final Map<String, String> _titleChoices = {};
-
   // Update Service
   final UpdateService _updateService = UpdateService();
 
   @override
   void initState() {
     super.initState();
+    _plan.addListener(_onPlanChanged);
+    _lifecycle = AppLifecycleListener(onExitRequested: () async {
+      _saveNow();
+      return AppExitResponse.exit;
+    });
     // Check for updates on app start
     _updateService.checkForUpdates().then((info) {
       if (mounted) {
@@ -112,7 +95,72 @@ class _HomePageState extends State<HomePage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final saved = context.read<AppState>().takeSavedPlan();
+    if (saved != null && _drafts.isEmpty) _restore(saved);
+  }
+
+  /// Zeigt den Zwischenstand der letzten Sitzung.
+  void _restore(Map<String, dynamic> saved) {
+    try {
+      _plan.restore(saved);
+    } catch (e) {
+      _log += 'Der gespeicherte Zwischenstand ist nicht lesbar: $e\n';
+      return;
+    }
+    _chosenPeriod = PeriodFilter.startFor(_drafts);
+    _tabIndex = 2;
+    final savedAt = DateFormat('dd.MM.yyyy HH:mm').format(DateTime.parse(saved['savedAt'] as String));
+    _log += 'Zwischenstand vom $savedAt geladen\n';
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Zwischenstand vom $savedAt geladen, du kannst dort weitermachen')),
+      );
+    });
+  }
+
+  void _onPlanChanged() {
+    if (!mounted) return;
+    context.read<AppState>().updateDuplicateMarkers(_drafts);
+    setState(() {});
+    _saveSoon();
+  }
+
+  /// Speichert kurz nach einer Änderung, bei vielen Änderungen höchstens einmal
+  /// pro Sekunde.
+  void _saveSoon() {
+    if (!mounted || context.read<AppState>().draftStore == null || (_saveTimer?.isActive ?? false)) return;
+    _saveTimer = Timer(const Duration(seconds: 1), _save);
+  }
+
+  void _saveNow() {
+    if (!(_saveTimer?.isActive ?? false)) return;
+    _saveTimer!.cancel();
+    _save();
+  }
+
+  void _save() {
+    if (_drafts.isEmpty) return; // beim Laden oder Berechnen, der alte Stand gilt noch
+    try {
+      context.read<AppState>().savePlan(DraftSummary.of(_drafts).openCount == 0 ? null : _plan.toJson());
+    } on FileSystemException catch (e) {
+      _log += 'FEHLER: Zwischenstand konnte nicht gespeichert werden: $e\n';
+    }
+  }
+
+  @override
+  void deactivate() {
+    _saveNow();
+    super.deactivate();
+  }
+
+  @override
   void dispose() {
+    _saveTimer?.cancel();
+    _lifecycle.dispose();
+    _plan.dispose();
     _updateService.dispose();
     super.dispose();
   }
@@ -145,21 +193,74 @@ class _HomePageState extends State<HomePage> {
     return out;
   }
 
-  /// Übernimmt einen Titel für alle Einträge desselben Meetings.
-  void _chooseTitle(DraftLog draft, String title) {
-    final original = draft.originalNote;
-    final before = draft.note;
-    if (original == null) return;
-    setState(() {
-      _titleChoices[original] = title;
-      for (final d in {..._drafts, ..._originalDrafts}) {
-        if (d.originalNote != original) continue;
-        if (d != draft && d.titleDecided && d.note != before) continue; // eigener Text bleibt
-        d.note = title;
-        d.titleDecided = true;
-      }
-    });
+  /// Ändert das Ticket. Bei einem Meeting auf Wunsch gleich für alle gleichen.
+  Future<void> _changeTicket(DraftLog draft, String ticket) async {
+    final same = _drafts.where((d) => d.isMeeting && d.isNew && d.meetingTitle == draft.meetingTitle).toList();
+    final others = same.where((d) => d != draft && d.issueKey != ticket).length;
+    var entries = [draft];
+    if (draft.isMeeting && others > 0) {
+      final choice = await _askForAll(draft.meetingTitle!, ticket, others);
+      if (choice == null || !mounted) return;
+      if (choice.all) entries = {draft, ...same}.toList();
+      if (choice.remember) context.read<AppState>().rememberMeetingTickets({draft.meetingTitle!: ticket});
+    }
+    _plan.setTicket(entries, ticket);
+    _loadSummary(ticket);
   }
+
+  Future<({bool all, bool remember})?> _askForAll(String title, String ticket, int others) {
+    var remember = true;
+    return showDialog<({bool all, bool remember})>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('Für alle gleichen Meetings?'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('„$title" ist noch $others-mal mit einem anderen Ticket geplant.'),
+              const SizedBox(height: 8),
+              CheckboxListTile(
+                value: remember,
+                onChanged: (on) => setDlg(() => remember = on!),
+                controlAffinity: ListTileControlAffinity.leading,
+                contentPadding: EdgeInsets.zero,
+                title: Text('Bei „Alle" als Regel merken: dieser Titel kommt künftig auf $ticket'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Abbrechen')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, (all: false, remember: false)),
+              child: const Text('Nur diesen Termin'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, (all: true, remember: remember)),
+              child: Text('Alle ${others + 1}'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Lädt den Titel eines Tickets, falls er noch fehlt.
+  Future<void> _loadSummary(String ticket) async {
+    if (_plan.summaries.containsKey(ticket)) return;
+    final s = context.read<AppState>().settings;
+    try {
+      final found = await JiraApi(baseUrl: s.jiraBaseUrl, email: s.jiraEmail, apiToken: s.jiraApiToken)
+          .fetchSummariesByKeys({ticket});
+      if (mounted && found.isNotEmpty) _plan.addSummaries(found);
+    } catch (_) {
+      // nur für die Anzeige
+    }
+  }
+
+  void _openReview([ReviewKind start = ReviewKind.meetings]) =>
+      showReviewDialog(context, plan: _plan, period: _period, onTicketUsed: _loadSummary, start: start);
 
   // ---------- UI ----------
 
@@ -528,7 +629,7 @@ class _HomePageState extends State<HomePage> {
 
   void _insertLog(int index, DateTime start, {bool isPause = false, bool isDoctorAppointment = false}) {
     final minutes = isPause ? 15 : (isDoctorAppointment ? 60 : 5);
-    setState(() => _drafts.insertAndShift(
+    _plan.edit((drafts) => drafts.insertAndShift(
           index,
           DraftLog(
             start: start,
@@ -542,35 +643,7 @@ class _HomePageState extends State<HomePage> {
         ));
   }
 
-  void _resetDay(String dayKey) {
-    // dayKey format: dd.MM.yyyy
-    setState(() {
-      // 1. Remove current drafts for this day
-      _drafts.removeWhere((d) => DateFormat('dd.MM.yyyy').format(d.start) == dayKey);
-      
-      // 2. Find original drafts for this day
-      final originalForDay = _originalDrafts.where((d) => DateFormat('dd.MM.yyyy').format(d.start) == dayKey);
-      
-      // 3. Add copies of original drafts
-      _drafts.addAll(originalForDay.map((d) => d.copy()));
-      
-      // 4. Sort
-      _drafts.sort((a, b) => a.start.compareTo(b.start));
-    });
-  }
-
-  void _resetAll() {
-    setState(() {
-      _drafts = _originalDrafts.map((d) => d.copy()).toList();
-    });
-  }
-
   List<Widget> _plannedSlivers(BuildContext context, List<DraftLog> drafts) {
-    // Zeiten und Tickets sind hier editierbar, die Markierung muss mitziehen
-    context.read<AppState>().updateDuplicateMarkers(drafts);
-
-    final settings = context.read<AppState>().settings;
-    final jira = JiraApi(baseUrl: settings.jiraBaseUrl, email: settings.jiraEmail, apiToken: settings.jiraApiToken);
     final period = _period;
     final shown = drafts.where((d) => period.contains(d.start)).toList();
     final byDay = <String, List<DraftLog>>{};
@@ -588,6 +661,7 @@ class _HomePageState extends State<HomePage> {
 
     final openTitles = shown.where((d) => d.hasOpenTitleSuggestion).length;
     final toCheck = shown.where((d) => d.needsCheck).length;
+    final skippedTitles = {for (final s in _plan.openSkipped) s.meetingTitle};
 
     // Berechne maximale Ticket-Breite basierend auf der längsten Ticket-Nummer
     final maxTicketLength = drafts.fold<int>(0, (max, d) => d.issueKey.length > max ? d.issueKey.length : max);
@@ -604,13 +678,33 @@ class _HomePageState extends State<HomePage> {
             children: [
               Text('Geplante Worklogs', style: Theme.of(context).textTheme.titleMedium),
               TextButton.icon(
-                onPressed: _resetAll,
+                onPressed: _plan.resetAll,
                 icon: const Icon(Icons.restore, size: 16),
                 label: const Text('Alle Zeitänderungen zurücksetzen'),
               ),
             ],
           ),
           const SizedBox(height: 8),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: _openReview,
+                icon: const Icon(Icons.checklist),
+                label: const Text('Durcharbeiten'),
+              ),
+              const Text('Gleiche Meetings und Tickets gesammelt prüfen und ändern'),
+              if (skippedTitles.isNotEmpty)
+                TextButton.icon(
+                  onPressed: () => _openReview(ReviewKind.skipped),
+                  icon: const Icon(Icons.event_busy, size: 18),
+                  label: Text('${skippedTitles.length} Termin(e) zählen nicht als Meeting. Bitte prüfen'),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
           _deltaLegend(),
           const SizedBox(height: 12),
           PeriodOverview(
@@ -678,7 +772,7 @@ class _HomePageState extends State<HomePage> {
                   ),
                   const SizedBox(width: 8),
                   TextButton.icon(
-                    onPressed: () => _resetDay(day),
+                    onPressed: () => _plan.resetDay(byDay[day]!.first.start),
                     icon: const Icon(Icons.restore, size: 16),
                     label: const Text('Zeitänderungen zurücksetzen'),
                     style: TextButton.styleFrom(
@@ -694,16 +788,6 @@ class _HomePageState extends State<HomePage> {
               Padding(
                 padding: const EdgeInsets.only(left: 8, bottom: 2),
                 child: Builder(builder: (_) {
-                  final draftId = _draftKey(w);
-                  final effectiveKey = _issueOverrides[draftId] ?? w.issueKey;
-                  
-                  // Override key in draft temporarily for display if needed, 
-                  // but DraftLogTile uses draft.issueKey. 
-                  // Actually we should sync them.
-                  if (effectiveKey != w.issueKey) {
-                     w.issueKey = effectiveKey;
-                  }
-
                   final idx = _drafts.indexOf(w);
                   final canUp = _drafts.canMerge(w, above: true);
                   final canDown = _drafts.canMerge(w, above: false);
@@ -736,29 +820,18 @@ class _HomePageState extends State<HomePage> {
                         ticketWidth: ticketWidth,
                         canMergeUp: canUp,
                         canMergeDown: canDown,
-                        onChanged: () => setState(() {}),
-                        onSplit: () => setState(() => _drafts.split(w)),
-                        onMerge: (up) => setState(() => _drafts.merge(w, above: up)),
-                        onTimeChanged: (s, e) => setState(() => _drafts.changeTime(w, s, e)),
-                        onDelete: () => setState(() => _drafts.deleteAndClose(w)),
-                        onTitleChosen: (title) => _chooseTitle(w, title),
-                        onConfirmed: () => setState(() => w.question = null),
-                        onTicketChanged: (newKey) {
-                          setState(() {
-                            _setIssueOverride(w, newKey);
-                            if (!_jiraSummaryCache.containsKey(newKey)) {
-                              jira.fetchSummariesByKeys({newKey}).then((m) {
-                                if (m.isNotEmpty && mounted) {
-                                  setState(() => _jiraSummaryCache.addAll(m));
-                                }
-                              });
-                            }
-                          });
-                        },
+                        onChanged: () => _plan.edit((_) {}),
+                        onSplit: () => _plan.edit((drafts) => drafts.split(w)),
+                        onMerge: (up) => _plan.edit((drafts) => drafts.merge(w, above: up)),
+                        onTimeChanged: (s, e) => _plan.edit((drafts) => drafts.changeTime(w, s, e)),
+                        onDelete: () => _plan.edit((drafts) => drafts.deleteAndClose(w)),
+                        onTitleChosen: (title) => _plan.chooseTitle(w, title),
+                        onConfirmed: () => _plan.confirm([w]),
+                        onTicketChanged: (newKey) => _changeTicket(w, newKey),
                         onPickTicket: () => showIssuePicker(
                           context,
                           originalKey: w.issueKey,
-                          currentKey: effectiveKey,
+                          suggestions: {for (final s in w.ticketSuggestions) s: _plan.summaries[s] ?? ''},
                           title: 'Ticket für ${DateFormat('dd.MM.yyyy HH:mm').format(w.start)} ändern',
                         ),
                       ),
@@ -810,6 +883,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _loadTimetacCsv(File file) async {
+    if (!await _confirmDiscard() || !mounted) return;
     final state = context.read<AppState>();
     final messenger = ScaffoldMessenger.of(context);
     final List<String> missing;
@@ -823,10 +897,10 @@ class _HomePageState extends State<HomePage> {
       final name = file.uri.pathSegments.last;
       final days = parsed.map((r) => r.date).toSet().toList()..sort();
       final fmt = DateFormat('dd.MM.yyyy');
+      _plan.clear();
       final period = days.isEmpty ? 'keine Tage' : '${fmt.format(days.first)} – ${fmt.format(days.last)}';
       setState(() {
         state.timetac = parsed;
-        _drafts = [];
         _log = 'CSV geladen: $name vom ${DateFormat('dd.MM.yyyy HH:mm').format(modified)}, '
             '${parsed.length} Zeilen, $period (${days.length} Tage)\n';
       });
@@ -851,6 +925,7 @@ class _HomePageState extends State<HomePage> {
 
   /// Lädt Termine über [read] und übernimmt sie. `null` = vom Benutzer abgebrochen.
   Future<void> _loadCalendar(Future<List<IcsEvent>?> Function() read) async {
+    if (!await _confirmDiscard() || !mounted) return;
     final state = context.read<AppState>();
     final messenger = ScaffoldMessenger.of(context);
     setState(() => _busy = true);
@@ -859,9 +934,9 @@ class _HomePageState extends State<HomePage> {
       if (events == null || !mounted) return;
       clearIcsDayCache();
       clearIcsRangeCache();
+      _plan.clear();
       setState(() {
         state.icsEvents = events;
-        _drafts = [];
         _log += 'Kalender geladen: ${events.length} Termine\n';
       });
       messenger.showSnackBar(SnackBar(content: Text('Kalender geladen: ${events.length} Termine')));
@@ -1052,7 +1127,8 @@ class _HomePageState extends State<HomePage> {
     if (!_drafts.any((d) => d.isManuallyModified && d.isNew)) return true;
     return await _confirm(
       'Änderungen verwerfen?',
-      'Deine Änderungen an den geplanten Worklogs sind noch nicht gebucht und gehen dabei verloren.',
+      'Geänderte Zeiten und Texte der geplanten Worklogs sind noch nicht gebucht und gehen dabei verloren. '
+          'Gewählte Tickets, Titel und Bestätigungen bleiben erhalten.',
       'Verwerfen',
     );
   }
@@ -1088,8 +1164,8 @@ class _HomePageState extends State<HomePage> {
     final state = context.read<AppState>();
     final fmt = DateFormat('dd.MM.yyyy');
     final range = picked.range;
+    _plan.clear();
     setState(() {
-      _drafts = [];
       if (range != null) {
         state.selectRange(range);
         _log += 'Zeitraum: ${fmt.format(range.start)} – ${fmt.format(range.end)}\n';
@@ -1104,9 +1180,8 @@ class _HomePageState extends State<HomePage> {
     final state = context.watch<AppState>();
     final locked = !state.isAllConfigured;
     final canCalculate = !locked && state.hasCsv && state.hasIcs;
-    final hasDatesSelected = (state.dateSelectionRangeMode && state.range != null) || 
-                              (!state.dateSelectionRangeMode && state.selectedDates.isNotEmpty);
-    final canCompare = state.hasCsv && hasDatesSelected && !_busy;
+    final canCompare = _daysToCompare(state).isNotEmpty && !_busy;
+    final comparesPeriod = _drafts.isNotEmpty && !_period.isEverything;
 
     return Card(
       child: Padding(
@@ -1135,7 +1210,7 @@ class _HomePageState extends State<HomePage> {
               FilledButton.icon(
                 onPressed: canCompare ? () => _compareWithTimetac(context) : null,
                 icon: const Icon(Icons.compare_arrows),
-                label: const Text('Zeiten vergleichen'),
+                label: Text(comparesPeriod ? 'Zeiten vergleichen: ${_period.label}' : 'Zeiten vergleichen'),
               ),
               const SizedBox(width: 16),
               SegmentedButton<bool>(
@@ -1188,16 +1263,6 @@ class _HomePageState extends State<HomePage> {
                 'CSV und Kalender laden, um „Berechnen" zu aktivieren.',
                 style: TextStyle(fontSize: 12, color: Colors.grey),
               ),
-            if (!canCompare && state.hasCsv)
-              const Text(
-                'Zeitraum wählen, um „Zeiten vergleichen" zu aktivieren.',
-                style: TextStyle(fontSize: 12, color: Colors.grey),
-              ),
-            if (!canCompare && !state.hasCsv)
-              const Text(
-                'CSV laden und Zeitraum wählen, um „Zeiten vergleichen" zu aktivieren.',
-                style: TextStyle(fontSize: 12, color: Colors.grey),
-              ),
           ],
         ),
       ),
@@ -1244,8 +1309,8 @@ class _HomePageState extends State<HomePage> {
     setState(() {
       _busy = true;
       _log += 'Berechne…\n';
-      _drafts = [];
     });
+    _plan.clear();
 
     try {
       clearIcsDayCache(); // defensiv
@@ -1369,54 +1434,16 @@ class _HomePageState extends State<HomePage> {
       final builder = DraftBuilder(
         state: state,
         commits: ordered,
-        titleChoices: _titleChoices,
+        titleChoices: _plan.titleChoices,
         log: dayLog.write,
       );
 
       for (final day in csvDays) {
-        // Ticket-Overrides anwenden, falls gesetzt
-        final withOverrides = builder.buildDay(day).map((d) {
-          final id = _draftKey(d);
-          final overridden = _issueOverrides[id];
-          if (overridden != null && overridden.trim().isNotEmpty && overridden != d.issueKey) {
-            return d.copy()
-              ..issueKey = overridden
-              ..question = null;
-          }
-          return d;
-        }).toList();
-
-        allDrafts.addAll(withOverrides.where((d) => d.duration.inMinutes >= 1));
-
+        allDrafts.addAll(builder.buildDay(day).where((d) => d.duration.inMinutes >= 1));
       }
+      allDrafts.forEach(_plan.applyChoices);
 
       _log += dayLog.toString();
-
-      // -------- Summaries laden (nur für Anzeige) --------
-      final overrideKeys = _issueOverrides.values.where((e) => e.trim().isNotEmpty).toSet();
-      final nonMeetingKeys = allDrafts
-          .where((d) => !d.isPause && d.issueKey.isNotEmpty && d.issueKey != state.settings.meetingIssueKey)
-          .map((d) => d.issueKey)
-          .toSet();
-
-      final needSummaries = {...nonMeetingKeys, ...overrideKeys};
-      Map<String, String> summaries = {};
-      if (needSummaries.isNotEmpty) {
-        _showProgress('Lade Titel von ${needSummaries.length} Tickets…');
-        summaries = await jira.fetchSummariesByKeys(needSummaries);
-        _log += 'Jira Summaries geholt: ${summaries.length}/${needSummaries.length}\n';
-      }
-      _jiraSummaryCache = summaries;
-
-      // Notes für Arbeits-Blöcke (GitLab-basiert) mit Ticket-Titel ersetzen
-    for (final d in allDrafts) {
-      if (d.note == 'Arbeit') {
-        final sum = summaries[d.issueKey];
-        if (sum != null && sum.isNotEmpty) {
-          d.note = 'Arbeit – $sum';
-        }
-      }
-    }
 
       try {
         await state.refreshDuplicateState(
@@ -1429,12 +1456,22 @@ class _HomePageState extends State<HomePage> {
             'Vor dem Buchen wird der Abgleich wiederholt.');
       }
 
-      // Drafts direkt übernehmen, note NICHT mit Titeln anreichern
+      await _suggestFromJiraActivity(jira, allDrafts);
+
+      final tickets = {
+        for (final d in allDrafts)
+          if (!d.shouldSkipBooking) ...{d.issueKey, ...d.ticketSuggestions},
+      }..remove('');
+      _showProgress('Lade Titel von ${tickets.length} Tickets…');
+      final summaries = await jira.fetchSummariesByKeys(tickets);
+      _log += 'Jira Summaries geholt: ${summaries.length}/${tickets.length}\n';
+
+      _plan
+        ..replace(allDrafts, skipped: builder.skipped)
+        ..addSummaries(summaries);
       setState(() {
-        _drafts = allDrafts;
         _chosenPeriod = PeriodFilter.startFor(allDrafts);
         _onlyToCheck = false;
-        _originalDrafts = allDrafts.map((d) => d.copy()).toList();
       });
 
       if (allDrafts.isEmpty) {
@@ -1456,6 +1493,35 @@ class _HomePageState extends State<HomePage> {
     if (warnings.isNotEmpty) {
       setState(() => _log += warnings.map((w) => 'WARNUNG: $w\n').join());
       if (mounted) await showMessageDialog(context, 'Bitte prüfen', warnings.join('\n\n'));
+    }
+  }
+
+  /// Sucht für offene Arbeit an Tagen ohne Commits, welche Tickets an dem Tag in
+  /// Jira bearbeitet wurden. Das sind nur Vorschläge, ohne sie geht es auch.
+  Future<void> _suggestFromJiraActivity(JiraApi jira, List<DraftLog> drafts) async {
+    final state = context.read<AppState>();
+    final accountId = state.jiraAccountId;
+    final guessed = drafts
+        .where((d) => d.isWork && d.isNew && (d.question != null || state.settings.noGitlabAccount))
+        .toList();
+    if (accountId == null || guessed.isEmpty) return;
+
+    DateTime dayOf(DraftLog d) => DateTime(d.start.year, d.start.month, d.start.day);
+    final days = {for (final d in guessed) dayOf(d)}.toList();
+    var done = 0;
+    try {
+      final found = await mapParallel(days, 4, (day) async {
+        final tickets = await jira.fetchTicketsTouchedOn(day, accountId);
+        _showProgress('Suche Vorschläge in Jira: Tag ${++done} von ${days.length}…');
+        return tickets;
+      });
+      final byDay = {for (final (i, day) in days.indexed) day: found[i]};
+      for (final d in guessed) {
+        d.ticketSuggestions = byDay[dayOf(d)]!;
+      }
+      _log += 'Jira-Aktivität: Vorschläge für ${found.where((t) => t.isNotEmpty).length} von ${days.length} Tagen\n';
+    } catch (e) {
+      _log += 'Jira-Aktivität nicht verfügbar, deshalb keine Vorschläge: $e\n';
     }
   }
 
@@ -1497,9 +1563,6 @@ class _HomePageState extends State<HomePage> {
     // Direkt vor dem Buchen neu abgleichen: Seit dem Berechnen können Tickets
     // geändert oder Einträge gebucht worden sein.
     try {
-      for (final d in drafts) {
-        d.issueKey = _issueOverrides[_draftKey(d)] ?? d.issueKey;
-      }
       await state.refreshDuplicateState(
         drafts,
         onProgress: (done, total) => _showProgress('Prüfe vorhandene Buchungen: Ticket $done von $total…'),
@@ -1650,27 +1713,18 @@ class _HomePageState extends State<HomePage> {
         // Update progress
         progressNotifier.value = (i + 1, total, '$key – ${DateFormat('dd.MM.yyyy').format(d.start)}');
         
-        // Entferne Präfix für Jira (z.B. "Meeting 09:00–10:00 – " oder "Arbeit")
-        String jiraComment = d.note;
-        // Pattern: "Meeting HH:mm–HH:mm – Titel" oder "Meeting HH:mm–HH:mm"
-        final meetingPrefixPattern = RegExp(r'^Meeting\s+\d{1,2}:\d{2}[–-]\d{1,2}:\d{2}\s*[–-]?\s*');
-        if (meetingPrefixPattern.hasMatch(jiraComment)) {
-          jiraComment = jiraComment.replaceFirst(meetingPrefixPattern, '').trim();
-        } else if (jiraComment == 'Arbeit' || jiraComment.startsWith('Arbeit ')) {
-          jiraComment = '';
-        }
-        
         final res = await worklogApi.createWorklog(
           issueKeyOrId: keyOrId,
           started: d.start,
           timeSpentSeconds: d.duration.inSeconds,
-          comment: jiraComment,
+          comment: d.jiraComment,
         );
         if (res.ok) {
           ok++;
           failuresInARow = 0;
           totalBookedDuration += d.duration;
           state.registerBooked(d, key);
+          _saveSoon();
           _log += 'OK (Jira) $key '
               '${DateFormat('dd.MM.yyyy').format(d.start)} '
               '${d.duration.inMinutes}m\n';
@@ -1768,15 +1822,26 @@ class _HomePageState extends State<HomePage> {
           _busy = false;
           _busyText = null;
         });
+        _onPlanChanged(); // was gebucht ist, neu markieren
       }
     }
+  }
+
+  /// Die gewählten Tage, sonst alle aus der CSV. Nach dem Berechnen zählt davon
+  /// nur der Ausschnitt, der gerade gezeigt wird.
+  Set<DateTime> _daysToCompare(AppState state) {
+    if (!state.hasCsv) return const {};
+    final chosen = state.effectiveSelectedDates;
+    final days = chosen.isNotEmpty ? chosen : {for (final r in state.timetac) r.date};
+    final period = _drafts.isEmpty ? const PeriodFilter() : _period;
+    return days.where(period.contains).toSet();
   }
 
   Future<void> _compareWithTimetac(BuildContext context) async {
     final state = context.read<AppState>();
     
     // Check if dates are selected (works for both modes)
-    final selectedDates = state.effectiveSelectedDates;
+    final selectedDates = _daysToCompare(state);
     if (selectedDates.isEmpty) {
       await showMessageDialog(context, 'Keine Tage ausgewählt', 'Bitte wähle zuerst einen Zeitraum oder einzelne Tage aus.');
       return;

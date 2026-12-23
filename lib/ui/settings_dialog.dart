@@ -392,7 +392,9 @@ Future<void> showSettingsDialog(BuildContext context) async {
                                     const Text(
                                       'Regeln werden von oben nach unten geprüft. '
                                       'Die erste passende Regel bestimmt das Ticket. '
-                                      'Verglichen wird gegen den Meeting-Titel (Summary).',
+                                      'Verglichen wird gegen den Meeting-Titel (Summary). '
+                                      'Steht ein Titel in Anführungszeichen, gilt die Regel nur für genau diesen Titel '
+                                      'und hat Vorrang.',
                                     ),
                                     const SizedBox(height: 8),
                                     ListView.builder(
@@ -1055,7 +1057,9 @@ Future<void> showSettingsDialog(BuildContext context) async {
                                   children: [
                                     sectionTitle(ctx, 'Nicht-Meeting-Titel (eine Zeile pro Stichwort)'),
                                     const Text(
-                                        'Termine wo diese Phrasen vorkommen, werden ignoriert und nicht als Meeting gezählt.'),
+                                        'Termine wo diese Phrasen vorkommen, werden ignoriert und nicht als Meeting gezählt. '
+                                        'Mit ! am Anfang (z.B. „!Skill-Workshop") zählen Termine mit genau diesem Titel '
+                                        'trotzdem als Meeting.'),
                                     Container(
                                       decoration: BoxDecoration(
                                         border: Border.all(color: Theme.of(ctx).dividerColor),

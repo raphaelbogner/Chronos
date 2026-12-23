@@ -15,6 +15,9 @@ enum DeltaState {
 }
 
 class DraftLog {
+  /// Titel des Kalendertermins, null = kein Meeting
+  final String? meetingTitle;
+
   DateTime start;
   DateTime end;
   String issueKey;
@@ -31,6 +34,9 @@ class DraftLog {
 
   /// Warum das Ticket geprüft werden sollte, null = eindeutig oder bestätigt
   String? question;
+
+  /// Tickets, die um diesen Tag in Jira bearbeitet wurden
+  List<String> ticketSuggestions;
 
   DeltaState deltaState;
 
@@ -51,15 +57,28 @@ class DraftLog {
   /// Ob dieser Eintrag beim Buchen übersprungen werden soll
   bool get shouldSkipBooking => isPause || isDoctorAppointment;
 
+  bool get isMeeting => meetingTitle != null;
+  bool get isWork => !isMeeting && !shouldSkipBooking;
+
+  /// Kommentar für Jira. Der automatische Text „Arbeit – Tickettitel" steht
+  /// dort schon am Ticket und wird weggelassen.
+  String get jiraComment {
+    bool isAutomatic(String text) => text == 'Arbeit' || text.startsWith('Arbeit – ');
+    if (!titleDecided && isAutomatic(note)) return '';
+    return note.split(' | ').map((part) => part.trim()).where((part) => !isAutomatic(part)).join(' | ');
+  }
+
   DraftLog({
     required this.start,
     required this.end,
     required this.issueKey,
     required this.note,
+    this.meetingTitle,
     this.originalNote,
     this.titleSuggestions = const [],
     this.titleDecided = false,
     this.question,
+    this.ticketSuggestions = const [],
     this.deltaState = DeltaState.newEntry,
     this.isManuallyModified = false,
     this.isPause = false,
@@ -71,14 +90,48 @@ class DraftLog {
         end: end,
         issueKey: issueKey,
         note: note,
+        meetingTitle: meetingTitle,
         originalNote: originalNote,
         titleSuggestions: titleSuggestions,
         titleDecided: titleDecided,
         question: question,
+        ticketSuggestions: ticketSuggestions,
         deltaState: deltaState,
         isManuallyModified: isManuallyModified,
         isPause: isPause,
         isDoctorAppointment: isDoctorAppointment,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'start': start.toIso8601String(),
+        'end': end.toIso8601String(),
+        'issueKey': issueKey,
+        'note': note,
+        if (meetingTitle != null) 'meetingTitle': meetingTitle,
+        if (originalNote != null) 'originalNote': originalNote,
+        if (titleSuggestions.isNotEmpty) 'titleSuggestions': titleSuggestions,
+        if (titleDecided) 'titleDecided': true,
+        if (question != null) 'question': question,
+        if (ticketSuggestions.isNotEmpty) 'ticketSuggestions': ticketSuggestions,
+        if (isManuallyModified) 'isManuallyModified': true,
+        if (isPause) 'isPause': true,
+        if (isDoctorAppointment) 'isDoctorAppointment': true,
+      };
+
+  factory DraftLog.fromJson(Map<String, dynamic> m) => DraftLog(
+        start: DateTime.parse(m['start'] as String),
+        end: DateTime.parse(m['end'] as String),
+        issueKey: m['issueKey'] as String,
+        note: m['note'] as String,
+        meetingTitle: m['meetingTitle'] as String?,
+        originalNote: m['originalNote'] as String?,
+        titleSuggestions: [...?(m['titleSuggestions'] as List?)?.cast<String>()],
+        titleDecided: m['titleDecided'] == true,
+        question: m['question'] as String?,
+        ticketSuggestions: [...?(m['ticketSuggestions'] as List?)?.cast<String>()],
+        isManuallyModified: m['isManuallyModified'] == true,
+        isPause: m['isPause'] == true,
+        isDoctorAppointment: m['isDoctorAppointment'] == true,
       );
 }
 

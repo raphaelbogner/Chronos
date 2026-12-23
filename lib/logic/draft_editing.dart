@@ -81,6 +81,34 @@ extension DraftEditing on List<DraftLog> {
     remove(log);
   }
 
+  /// Schneidet [meeting] in die Arbeitszeit. Pausen und andere Meetings bleiben,
+  /// mit [onlyNew] auch schon gebuchte Zeiten.
+  void cutInMeeting(DraftLog meeting, {bool onlyNew = false}) {
+    const minimum = Duration(minutes: 1); // kürzere Einträge nimmt Jira nicht an
+    DraftLog? inserted;
+    for (final work in toList()) {
+      if (!work.isWork || (onlyNew && !work.isNew)) continue;
+      final start = work.start.isAfter(meeting.start) ? work.start : meeting.start;
+      final end = work.end.isBefore(meeting.end) ? work.end : meeting.end;
+      if (end.difference(start) < minimum) continue;
+
+      final continues = inserted != null && inserted.end.isAtSameMomentAs(start);
+      final piece = continues
+          ? null
+          : (meeting.copy()
+            ..start = start
+            ..end = end);
+      if (continues) inserted.end = end;
+      final i = indexOf(work);
+      replaceRange(i, i + 1, [
+        if (start.difference(work.start) >= minimum) work.copy()..end = start,
+        ?piece,
+        if (work.end.difference(end) >= minimum) work.copy()..start = end,
+      ]);
+      inserted = piece ?? inserted;
+    }
+  }
+
   /// Fügt [log] an [index] ein und schiebt den Beginn des nächsten Eintrags,
   /// falls sich beide überschneiden.
   void insertAndShift(int index, DraftLog log) {
