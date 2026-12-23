@@ -6,11 +6,15 @@ import 'package:chronos/services/outlook_calendar.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Ersetzt Outlook in PowerShell durch ein Objekt mit derselben Schnittstelle.
-String withFakeOutlook(String script, String items) => '''
+String withFakeOutlook(String script, String items, {bool hasAccount = true, int stored = 1}) => '''
+function Test-Path {
+  param(\$path)
+  if (\$path -is [array]) { \$false, \$${hasAccount ? 'true' : 'false'} } else { \$true }
+}
 function New-Object {
   param([string]\$ComObject, [Parameter(Position = 0)]\$TypeName, [Parameter(Position = 1)]\$ArgumentList)
   if (-not \$ComObject) { return Microsoft.PowerShell.Utility\\New-Object \$TypeName \$ArgumentList }
-  \$items = [pscustomobject]@{ IncludeRecurrences = \$false }
+  \$items = [pscustomobject]@{ IncludeRecurrences = \$false; Count = $stored }
   \$items | Add-Member ScriptMethod Sort { param(\$by) }
   \$items | Add-Member ScriptMethod Restrict { param(\$filter) [Console]::Error.Write(\$filter); $items }
   \$folder = [pscustomobject]@{ Items = \$items }
@@ -51,6 +55,18 @@ int meetings(Map<String, Object> e) {
 void main() {
   group('PowerShell script', () {
     final script = outlookScript(DateTime(2026, 5, 1), DateTime(2026, 5, 31));
+
+    test('stops before the setup assistant when Outlook has no account', () async {
+      final result = await runScript(withFakeOutlook(script, item, hasAccount: false));
+      expect(result.exitCode, 4, reason: result.stderr);
+      expect(result.stdout, isEmpty);
+    });
+
+    test('reports a calendar that Outlook has not downloaded yet', () async {
+      final result = await runScript(withFakeOutlook(script, item, stored: 0));
+      expect(result.exitCode, 5, reason: result.stderr);
+      expect(result.stdout, isEmpty);
+    });
 
     test('returns the events and includes the last day', () async {
       final result = await runScript(withFakeOutlook(script, item));

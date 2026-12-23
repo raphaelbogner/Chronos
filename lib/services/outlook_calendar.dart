@@ -37,6 +37,23 @@ Future<List<IcsEvent>> readOutlookCalendar(DateTime from, DateTime to) async {
   if (exitCode == 3) {
     throw OutlookException('Das klassische Outlook ist nicht installiert oder lässt sich nicht starten.');
   }
+  if (exitCode == 4) {
+    throw OutlookException('Im klassischen Outlook ist noch kein Konto eingerichtet.\n\n'
+        '1. Öffne im Startmenü „Outlook (classic)". Der Assistent kann sich „Outlook 2016" nennen, das ist richtig so.\n'
+        '2. Melde dich mit deinem Firmenkonto an.\n'
+        '3. Warte, bis unten „Alle Ordner sind auf dem neuesten Stand" steht.\n'
+        '4. Klicke hier noch einmal auf „Aus Outlook laden".\n\n'
+        'Das ist nur einmal nötig. Das neue Outlook kannst du danach weiter verwenden.');
+  }
+  if (exitCode == 5) {
+    throw OutlookException('Der Kalender im klassischen Outlook ist noch leer. Wahrscheinlich hat Outlook ihn noch '
+        'nicht vom Server geladen.\n\n'
+        '1. Öffne im Startmenü „Outlook (classic)" und lass es offen. Von Chronos gestartet schließt es sich gleich '
+        'wieder und lädt nicht weiter.\n'
+        '2. Wechsle dort zum Kalender und warte, bis deine Termine da sind und unten „Alle Ordner sind auf dem '
+        'neuesten Stand" steht.\n'
+        '3. Klicke hier noch einmal auf „Aus Outlook laden".');
+  }
   if (exitCode != 0) throw OutlookException('Outlook-Abfrage fehlgeschlagen: ${(await errors).trim()}');
   return parseOutlookEvents(await output);
 }
@@ -71,8 +88,13 @@ String outlookScript(DateTime from, DateTime to) {
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding \$false
 \$from = ${day(from)}
 \$to = ${day(DateTime(to.year, to.month, to.day + 1))}
+# Ohne eingerichtetes Konto würde sich nur der Einrichtungsassistent öffnen
+\$profiles = 'HKCU:\\Software\\Microsoft\\Office\\*\\Outlook\\Profiles\\*',
+  'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows Messaging Subsystem\\Profiles\\*'
+if ((Test-Path 'Registry::HKEY_CLASSES_ROOT\\Outlook.Application') -and -not (Test-Path \$profiles).Contains(\$true)) { exit 4 }
 try { \$outlook = New-Object -ComObject Outlook.Application } catch { exit 3 }
 \$items = \$outlook.GetNamespace('MAPI').GetDefaultFolder(9).Items
+if (\$items.Count -eq 0) { exit 5 }
 \$items.Sort('[Start]')
 \$items.IncludeRecurrences = \$true
 \$filter = "[Start] < '" + \$to.ToString('g') + "' AND [End] > '" + \$from.ToString('g') + "'"

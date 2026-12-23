@@ -144,7 +144,7 @@ flutter run -d windows   # oder macos / linux
 
 ### Outlook-Kalender laden
 
-Unter Windows genügt **„Aus Outlook laden"**. Chronos liest dann die Termine im Zeitraum der geladenen CSV direkt aus dem klassischen Outlook. Es muss installiert, aber nicht geöffnet sein.
+Unter Windows genügt **„Aus Outlook laden"**. Chronos liest dann die Termine im Zeitraum der geladenen CSV direkt aus dem klassischen Outlook. Es muss installiert, aber nicht geöffnet sein. Beim ersten Mal in „Outlook (classic)“ mit dem Firmenkonto anmelden (der Assistent kann sich „Outlook 2016“ nennen) und warten, bis alle Ordner geladen sind.
 
 ### Alternative: Outlook ICS-Datei bekommen (Outlook Classic)
 

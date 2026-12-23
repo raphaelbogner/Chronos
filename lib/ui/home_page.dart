@@ -1051,7 +1051,8 @@ class _HomePageState extends State<HomePage> {
                 showMessageDialog(context, 
                   'Kalender laden',
                   '„Aus Outlook laden" liest den Kalender direkt aus dem klassischen Outlook. Es muss installiert sein, '
-                      'aber nicht geöffnet. Lade zuerst die Timetac-CSV, dann passt der Zeitraum.\n\n'
+                      'aber nicht geöffnet. Beim ersten Mal musst du dich dort einmal mit deinem Firmenkonto anmelden und warten, '
+                      'bis alle Ordner geladen sind. Lade zuerst die Timetac-CSV, dann passt der Zeitraum.\n\n'
                       'Alternativ über eine ICS-Datei:\n'
                   'Schritt 1: Outlook (Classic) öffnen (WICHTIG! Es muss wirklich Outlook Classic sein.)\n'
                       'Schritt 2: Links auf den Kalendar-Tab wechseln.\n'
