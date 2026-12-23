@@ -16,47 +16,52 @@ class DeleteModeService {
   /// Holt alle Worklogs des eingeloggten Users in einem gewissen Zeitraum.
   /// Gibt eine Map zurück: Datum (yyyy-MM-dd) -> Liste von JiraWorklog
   Future<Map<String, List<JiraWorklog>>> fetchWorklogsForPeriod(DateTime start, DateTime end) async {
-    // 1. Issues finden, wo ich Worklogs habe im Zeitraum
-    // JQL: worklogAuthor = currentUser() AND worklogDate >= "yyyy-mm-dd" AND worklogDate <= "yyyy-mm-dd"
-    final sStr = DateFormat('yyyy-MM-dd').format(start);
-    final eStr = DateFormat('yyyy-MM-dd').format(end);
-
-    final jql = 'worklogAuthor = "$currentUserAccountId" AND worklogDate >= "$sStr" AND worklogDate <= "$eStr"';
-    
-    // Wir holen Issues. Leider gibt Jira API keine direkte "Get all worklogs for user" API, 
-    // man muss über die Issues gehen. Das kann teuer sein bei vielen Issues.
-    final issueKeys = await jiraApi.searchJql(jql, maxResults: 200);
+    final logs = await fetchMyWorklogs(from: start, to: end);
 
     final result = <String, List<JiraWorklog>>{};
-
-    // 2. Für jedes Issue Worklogs laden und filtern
-    for (final key in issueKeys) {
-      try {
-        final logs = await worklogApi.fetchWorklogsForIssue(issueKeyOrId: key);
-        for (final w in logs) {
-          // Filter: User muss übereinstimmen
-          if (w.authorAccountId != currentUserAccountId) continue;
-          
-          // Filter: Datum muss im Zeitraum liegen (ignorieren wir Zeitzonen-Feinheiten, nehmen wir Local vom Start)
-          // JiraWorklogData ist DateTime (UTC je nach Parser, aber wir haben es local geparsed)
-          final d = w.started; 
-          // Check range strict?
-          // Wir nehmen Tag genau:
-          if (d.isBefore(start) && !_isSameDay(d, start)) continue;
-          if (d.isAfter(end) && !_isSameDay(d, end)) continue;
-
-          final dateKey = DateFormat('yyyy-MM-dd').format(d);
-          result.putIfAbsent(dateKey, () => []).add(w);
-        }
-      } catch (_) {
-        // Fail silent for single issue
-      }
+    for (final w in logs) {
+      result.putIfAbsent(DateFormat('yyyy-MM-dd').format(w.started), () => []).add(w);
     }
-
     return result;
   }
 
-  bool _isSameDay(DateTime a, DateTime b) {
-    return a.year == b.year && a.month == b.month && a.day == b.day;
+  /// Alle eigenen Worklogs, die an den Tagen [from] bis [to] (inklusive) beginnen,
+  /// über alle Tickets hinweg.
+  ///
+  /// Die Jira-Suche kennt frische Buchungen teils erst verzögert. Tickets in
+  /// [alsoCheckIssues] werden deshalb immer direkt abgefragt.
+  ///
+  /// Wirft bei Fehlern, statt unvollständige Daten zu liefern.
+  Future<List<JiraWorklog>> fetchMyWorklogs({
+    required DateTime from,
+    required DateTime to,
+    Set<String> alsoCheckIssues = const {},
+  }) async {
+    final firstDay = DateTime(from.year, from.month, from.day);
+    final dayAfter = DateTime(to.year, to.month, to.day + 1);
+
+    // Jira rechnet worklogDate in der Zeitzone des Jira-Profils, daher je einen
+    // Tag Reserve; exakt gefiltert wird unten.
+    final fmt = DateFormat('yyyy-MM-dd');
+    final jqlFrom = fmt.format(DateTime(from.year, from.month, from.day - 1));
+    final jqlTo = fmt.format(dayAfter);
+    final jql =
+        'worklogAuthor = "$currentUserAccountId" AND worklogDate >= "$jqlFrom" AND worklogDate <= "$jqlTo"';
+
+    // Jira bietet keine "alle Worklogs eines Users"-Abfrage, daher über die Issues.
+    final issueKeys = <String>{
+      ...await jiraApi.searchJql(jql),
+      ...alsoCheckIssues.map((k) => k.trim().toUpperCase()).where((k) => k.isNotEmpty),
+    };
+
+    final byId = <String, JiraWorklog>{};
+    for (final key in issueKeys) {
+      for (final w in await worklogApi.fetchWorklogsForIssue(issueKeyOrId: key)) {
+        if (w.authorAccountId != currentUserAccountId) continue;
+        if (w.started.isBefore(firstDay) || !w.started.isBefore(dayAfter)) continue;
+        byId.putIfAbsent(w.id, () => w);
+      }
+    }
+    return byId.values.toList();
   }
 }

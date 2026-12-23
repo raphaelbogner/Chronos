@@ -1,6 +1,7 @@
 // lib/services/ics_parser.dart
 import 'dart:convert';
 
+import 'package:chronos/logic/recurrence_rule.dart';
 import 'package:chronos/models/models.dart';
 
 // =======================================================
@@ -162,7 +163,7 @@ bool _crossesMidnight(IcsEvent e) => e.start.day != e.end.day || e.start.isAfter
 bool _tooLong(IcsEvent e) => e.duration > const Duration(hours: 10);
 
 // =======================================================
-//         RECURRENCE EXPANSION (Daily/Weekly + EXDATE)
+//         RECURRENCE EXPANSION (RRULE + EXDATE)
 // =======================================================
 
 List<IcsEvent> _expandRecurringForWindow({
@@ -174,134 +175,71 @@ List<IcsEvent> _expandRecurringForWindow({
   final out = <IcsEvent>[];
 
   for (final e in recurring) {
-    final rule = e.rrule;
-    if (rule == null || rule.trim().isEmpty) continue;
+    final raw = e.rrule;
+    if (raw == null || raw.trim().isEmpty) continue;
 
-    // RRULE parsieren
-    final parts = <String, String>{};
-    for (final p in rule.split(';')) {
-      final i = p.indexOf('=');
-      if (i > 0) {
-        parts[p.substring(0, i).toUpperCase()] = p.substring(i + 1);
-      }
-    }
-
-    final freq = (parts['FREQ'] ?? '').toUpperCase();
-    if (freq != 'DAILY' && freq != 'WEEKLY') {
-      if (!(e.end.isBefore(from) || e.start.isAfter(to))) {
-        out.add(e);
-      }
+    final rule = RecurrenceRule.tryParse(raw, e.start);
+    if (rule == null) {
+      // Unbekannte Regel: wenigstens den ersten Termin berücksichtigen
+      if (!(e.end.isBefore(from) || e.start.isAfter(to))) out.add(e);
       continue;
     }
 
-    final until = parts['UNTIL'] != null ? _parseIcsDateTimeFlexible(parts['UNTIL']!) : null;
-    final count = parts['COUNT'] != null ? int.tryParse(parts['COUNT']!) : null;
-    final interval = parts['INTERVAL'] != null ? (int.tryParse(parts['INTERVAL']!) ?? 1) : 1;
+    final until = _parseUntil(rule.untilRaw);
+    final count = rule.count;
+    final duration = e.end.difference(e.start);
 
-    final rawByDay = parts['BYDAY'];
-    final byday = (rawByDay != null && rawByDay.isNotEmpty)
-        ? rawByDay.split(',').map((s) => s.toUpperCase().trim()).where((s) => s.isNotEmpty).toList()
-        : (freq == 'WEEKLY'
-            ? <String>[
-                const {
-                  DateTime.monday: 'MO',
-                  DateTime.tuesday: 'TU',
-                  DateTime.wednesday: 'WE',
-                  DateTime.thursday: 'TH',
-                  DateTime.friday: 'FR',
-                  DateTime.saturday: 'SA',
-                  DateTime.sunday: 'SU',
-                }[e.start.weekday]!,
-              ]
-            : const <String>[]);
+    final excluded = <DateTime>[
+      ...e.exdates,
+      if (e.uid != null) ...?exceptionsByUid[e.uid!],
+    ];
+    bool isExcluded(DateTime dt) =>
+        excluded.any((ex) => ex.year == dt.year && ex.month == dt.month && ex.day == dt.day);
 
-    bool matchesByDay(DateTime dt) {
-      if (freq != 'WEEKLY') return true;
-      const map = {
-        DateTime.monday: 'MO',
-        DateTime.tuesday: 'TU',
-        DateTime.wednesday: 'WE',
-        DateTime.thursday: 'TH',
-        DateTime.friday: 'FR',
-        DateTime.saturday: 'SA',
-        DateTime.sunday: 'SU',
-      };
-      return byday.contains(map[dt.weekday]);
-    }
+    var occurrences = 0;
 
-    bool inInterval(DateTime dt) {
-      if (interval <= 1) return true;
-      final base = DateTime(e.start.year, e.start.month, e.start.day);
-      final deltaDays = dt.difference(base).inDays;
-      if (freq == 'DAILY') {
-        return deltaDays % interval == 0;
-      }
-      if (freq == 'WEEKLY') {
-        final weeks = deltaDays ~/ 7;
-        return weeks % interval == 0;
-      }
-      return true;
-    }
+    for (var i = 0;; i++) {
+      // Kalendertage statt 24-Stunden-Schritte, damit die Uhrzeit über die
+      // Zeitumstellung hinweg gleich bleibt
+      final start =
+          DateTime(e.start.year, e.start.month, e.start.day + i, e.start.hour, e.start.minute, e.start.second);
+      if (start.isAfter(to)) break;
+      if (until != null && start.isAfter(until)) break;
+      if (count != null && occurrences >= count) break;
+      if (!rule.occursOn(start)) continue;
 
-    final exdatesFromExceptions = e.uid != null ? (exceptionsByUid[e.uid!] ?? const <DateTime>[]) : const <DateTime>[];
+      occurrences++; // COUNT zählt auch abgesagte und verschobene Termine mit
+      if (isExcluded(start)) continue;
 
-    bool isExcluded(DateTime dt) {
-      bool hit(List<DateTime> xs) => xs.any((ex) => ex.year == dt.year && ex.month == dt.month && ex.day == dt.day);
-      return hit(e.exdates) || hit(exdatesFromExceptions);
-    }
+      final end = start.add(duration);
+      if (end.isBefore(from)) continue;
 
-    var instStart = e.start;
-    var instEnd = e.end;
-    var emitted = 0;
-
-    // Loop über alle möglichen Tage, bis wir aus dem Fenster raus sind
-    while (true) {
-      if (instStart.isAfter(to)) break;
-      if (until != null && instStart.isAfter(until)) break;
-      if (count != null && emitted >= count) break;
-
-      final occurs = inInterval(instStart) &&
-          (freq == 'DAILY' || (freq == 'WEEKLY' && matchesByDay(instStart))) &&
-          !isExcluded(instStart);
-
-      if (occurs) {
-        emitted++; // COUNT zählt global
-
-        if (!(instEnd.isBefore(from) || instStart.isAfter(to))) {
-          out.add(IcsEvent(
-            start: instStart,
-            end: instEnd,
-            summary: e.summary,
-            allDay: e.allDay,
-            status: e.status,
-            transp: e.transp,
-            busyStatus: e.busyStatus,
-            uid: e.uid,
-            rrule: e.rrule,
-            categories: e.categories,
-            description: e.description,
-            attendeeCount: e.attendeeCount,
-            selfPartstat: e.selfPartstat,
-          ));
-        }
-      }
-
-      // Preserve local time across DST boundaries by using calendar days
-      // instead of adding 24 hours (which breaks during DST transitions)
-      final eventDuration = instEnd.difference(instStart);
-      instStart = DateTime(
-        instStart.year,
-        instStart.month,
-        instStart.day + 1,
-        instStart.hour,
-        instStart.minute,
-        instStart.second,
-      );
-      instEnd = instStart.add(eventDuration);
+      out.add(IcsEvent(
+        start: start,
+        end: end,
+        summary: e.summary,
+        allDay: e.allDay,
+        status: e.status,
+        transp: e.transp,
+        busyStatus: e.busyStatus,
+        uid: e.uid,
+        rrule: e.rrule,
+        categories: e.categories,
+        description: e.description,
+        attendeeCount: e.attendeeCount,
+        selfPartstat: e.selfPartstat,
+      ));
     }
   }
 
   return out;
+}
+
+DateTime? _parseUntil(String? raw) {
+  if (raw == null || raw.isEmpty) return null;
+  final until = _parseIcsDateTimeFlexible(raw);
+  // Reines Datum: der ganze Tag gehört noch zur Serie
+  return raw.contains('T') ? until : DateTime(until.year, until.month, until.day, 23, 59, 59);
 }
 
 // =======================================================
@@ -546,7 +484,9 @@ class _IcsDayCache {
         simple.add(e);
       }
 
-      if (hasRecurrenceId && e.uid != null && e.isLikelyCancelledOrDeclined) {
+      // Geänderte Einzeltermine ersetzen den Serientermin am ursprünglichen Tag,
+      // egal ob abgesagt oder nur verschoben.
+      if (hasRecurrenceId && e.uid != null) {
         (exceptionsByUid[e.uid!] ??= []).add(e.recurrenceId!);
       }
     }

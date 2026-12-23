@@ -2,6 +2,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'jira_api.dart' show JiraRequestException;
+
 class JiraWorklogResponse {
   JiraWorklogResponse({required this.ok, this.body});
   final bool ok;
@@ -15,6 +17,7 @@ class JiraWorklog {
     required this.authorAccountId,
     required this.started,
     required this.timeSpent,
+    this.comment = '',
   });
 
   final String id;
@@ -22,6 +25,9 @@ class JiraWorklog {
   final String authorAccountId;
   final DateTime started;
   final Duration timeSpent;
+
+  /// Kommentar als reiner Text (ohne Formatierung)
+  final String comment;
 
   DateTime get end => started.add(timeSpent);
 }
@@ -59,6 +65,16 @@ class JiraWorklogApi {
         }
       ]
     };
+  }
+
+  // Reiner Text aus einem ADF-Kommentar
+  static String _textFromAdf(dynamic node) {
+    if (node is String) return node; // API v2 liefert Text statt ADF
+    if (node is! Map) return '';
+    if (node['type'] == 'text') return (node['text'] ?? '').toString();
+    if (node['type'] == 'hardBreak') return '\n';
+    final children = (node['content'] as List?) ?? const [];
+    return children.map(_textFromAdf).join(node['type'] == 'doc' ? '\n' : '');
   }
 
   // Jira-Startzeit-Format: yyyy-MM-dd'T'HH:mm:ss.SSSZ (Offset ohne Doppelpunkt)
@@ -187,6 +203,8 @@ class JiraWorklogApi {
     }
   }
 
+  /// Alle Worklogs eines Tickets. Ein nicht (mehr) vorhandenes Ticket ergibt eine
+  /// leere Liste, jeder andere Fehler eine [JiraRequestException].
   Future<List<JiraWorklog>> fetchWorklogsForIssue({
     required String issueKeyOrId,
   }) async {
@@ -212,9 +230,9 @@ class JiraWorklogApi {
         final resp = await req.close().timeout(const Duration(seconds: 30));
         final body = await utf8.decodeStream(resp);
 
+        if (resp.statusCode == 404) break;
         if (resp.statusCode < 200 || resp.statusCode >= 300) {
-          // Bei 404 kannst du optional auf /rest/api/2/... zurückfallen
-          break;
+          throw JiraRequestException('Laden der Worklogs von $issueKeyOrId', resp.statusCode);
         }
 
         final json = jsonDecode(body) as Map;
@@ -244,11 +262,12 @@ class JiraWorklogApi {
               authorAccountId: authorAccountId,
               started: started,
               timeSpent: Duration(seconds: timeSpentSeconds),
+              comment: _textFromAdf(m['comment']).trim(),
             ),
           );
         }
 
-        if (startAt + worklogs.length >= total) {
+        if (worklogs.isEmpty || startAt + worklogs.length >= total) {
           break; // fertig paginiert
         }
 

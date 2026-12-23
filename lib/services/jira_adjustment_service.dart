@@ -1,5 +1,6 @@
 // lib/services/jira_adjustment_service.dart
 import 'package:intl/intl.dart';
+import '../logic/worklog_builder.dart';
 import '../models/models.dart';
 import 'jira_worklog_api.dart';
 
@@ -221,10 +222,13 @@ class JiraAdjustmentService {
     
     // --- SCHRITT 3: Pausen einfügen ---
     // Reguläre Pausen
+    // Gegen die schon angepassten Zeiten prüfen, sonst fehlt z.B. eine Pause, die
+    // erst durch das spätere Ende in den Worklog fällt.
+    final movedWorklogs = _withMovedTimes(sortedWorklogs, adjustments);
     for (final pause in allPauses) {
       _addPauseAdjustments(
         adjustments: adjustments,
-        worklogs: sortedWorklogs,
+        worklogs: movedWorklogs,
         pause: pause,
         pauseLabel: 'Pause',
       );
@@ -264,6 +268,31 @@ class JiraAdjustmentService {
     );
   }
   
+  /// Die Worklogs mit bereits geplanter neuer Start- und Endzeit. Einträge, von
+  /// denen dabei nichts übrig bleibt, fallen weg.
+  List<JiraWorklog> _withMovedTimes(List<JiraWorklog> worklogs, List<WorklogAdjustment> moves) {
+    final out = <JiraWorklog>[];
+    for (final wl in worklogs) {
+      var start = wl.started;
+      var end = wl.end;
+      for (final adj in moves.where((a) => identical(a.original, wl))) {
+        final newStart = adj.newStart ?? wl.started;
+        if (adj.type == AdjustmentType.moveStart) start = newStart;
+        if (adj.type == AdjustmentType.moveEnd) end = newStart.add(adj.newDuration ?? wl.timeSpent);
+      }
+      if (!end.isAfter(start)) continue;
+      out.add(JiraWorklog(
+        id: wl.id,
+        issueKey: wl.issueKey,
+        authorAccountId: wl.authorAccountId,
+        started: start,
+        timeSpent: end.difference(start),
+        comment: wl.comment,
+      ));
+    }
+    return out;
+  }
+
   /// Fügt Anpassungen für eine Pause hinzu
   void _addPauseAdjustments({
     required List<WorklogAdjustment> adjustments,
@@ -335,78 +364,108 @@ class JiraAdjustmentService {
     }
   }
   
-  /// Wendet einen Anpassungsplan an
+  /// Wendet einen Anpassungsplan an.
+  ///
+  /// Mehrere Anpassungen desselben Worklogs (z.B. zwei Pausen und ein neues Ende)
+  /// werden zuerst zu einem Endergebnis zusammengefasst und dann einmal
+  /// geschrieben. Einzeln nacheinander würden sie sich gegenseitig überschreiben
+  /// und Zeiten doppelt buchen.
   Future<List<String>> applyPlan(DayAdjustmentPlan plan) async {
-    final results = <String>[];
-    
+    final byWorklog = <String, List<WorklogAdjustment>>{};
     for (final adj in plan.adjustments) {
+      byWorklog.putIfAbsent('${adj.original.issueKey}/${adj.original.id}', () => []).add(adj);
+    }
+
+    final results = <String>[];
+    for (final adjustments in byWorklog.values) {
+      String? error;
       try {
-        switch (adj.type) {
-          case AdjustmentType.moveStart:
-          case AdjustmentType.moveEnd:
-          case AdjustmentType.shortenBefore:
-          case AdjustmentType.shortenAfter:
-            // Update existierenden Worklog
-            final response = await _worklogApi.updateWorklog(
-              issueKeyOrId: adj.original.issueKey,
-              worklogId: adj.original.id,
-              started: adj.newStart ?? adj.original.started,
-              timeSpentSeconds: (adj.newDuration ?? adj.original.timeSpent).inSeconds,
-            );
-            if (response.ok) {
-              results.add('✓ ${adj.description}');
-            } else {
-              results.add('✗ ${adj.description}: ${response.body ?? "Unbekannter Fehler"}');
-            }
-            break;
-            
-          case AdjustmentType.split:
-            // 1. Ersten Teil updaten
-            final resp1 = await _worklogApi.updateWorklog(
-              issueKeyOrId: adj.original.issueKey,
-              worklogId: adj.original.id,
-              started: adj.newStart ?? adj.original.started,
-              timeSpentSeconds: (adj.newDuration ?? adj.original.timeSpent).inSeconds,
-            );
-            if (!resp1.ok) {
-              results.add('✗ ${adj.description} (Teil 1): ${resp1.body ?? "Fehler"}');
-              break;
-            }
-            // 2. Zweiten Teil erstellen
-            if (adj.splitSecondPart != null) {
-              final resp2 = await _worklogApi.createWorklog(
-                issueKeyOrId: adj.original.issueKey,
-                started: adj.splitSecondPart!.started,
-                timeSpentSeconds: adj.splitSecondPart!.timeSpent.inSeconds,
-              );
-              if (!resp2.ok) {
-                results.add('✗ ${adj.description} (Teil 2): ${resp2.body ?? "Fehler"}');
-                break;
-              }
-            }
-            results.add('✓ ${adj.description}');
-            break;
-            
-          case AdjustmentType.delete:
-            final success = await _worklogApi.deleteWorklog(
-              issueKeyOrId: adj.original.issueKey,
-              worklogId: adj.original.id,
-            );
-            if (success) {
-              results.add('✓ ${adj.description}');
-            } else {
-              results.add('✗ ${adj.description}: Löschen fehlgeschlagen');
-            }
-            break;
-        }
+        error = await _applyToWorklog(adjustments);
       } catch (e) {
-        results.add('✗ ${adj.description}: $e');
+        error = '$e';
+      }
+      for (final adj in adjustments) {
+        results.add(error == null ? '✓ ${adj.description}' : '✗ ${adj.description}: $error');
       }
     }
-    
     return results;
   }
-  
+
+  /// Schreibt das Endergebnis für einen Worklog. Gibt `null` bei Erfolg zurück,
+  /// sonst die Fehlermeldung.
+  Future<String?> _applyToWorklog(List<WorklogAdjustment> adjustments) async {
+    final original = adjustments.first.original;
+    final segments = _targetSegments(adjustments);
+
+    if (segments.isEmpty) {
+      if (!adjustments.any((a) => a.type == AdjustmentType.delete)) {
+        return 'Der Eintrag liegt komplett außerhalb der Arbeitszeit, bitte manuell prüfen';
+      }
+      final ok = await _worklogApi.deleteWorklog(
+        issueKeyOrId: original.issueKey,
+        worklogId: original.id,
+      );
+      return ok ? null : 'Löschen fehlgeschlagen';
+    }
+
+    final updated = await _worklogApi.updateWorklog(
+      issueKeyOrId: original.issueKey,
+      worklogId: original.id,
+      started: segments.first.start,
+      timeSpentSeconds: segments.first.duration.inSeconds,
+    );
+    if (!updated.ok) return updated.body ?? 'Unbekannter Fehler';
+
+    final missing = <String>[];
+    for (final segment in segments.skip(1)) {
+      final created = await _worklogApi.createWorklog(
+        issueKeyOrId: original.issueKey,
+        started: segment.start,
+        timeSpentSeconds: segment.duration.inSeconds,
+        comment: original.comment,
+      );
+      if (!created.ok) {
+        final fmt = DateFormat('HH:mm');
+        missing.add('${fmt.format(segment.start)}-${fmt.format(segment.end)} (${created.body ?? 'Fehler'})');
+      }
+    }
+    return missing.isEmpty ? null : 'Gekürzt, aber nicht neu angelegt: ${missing.join(', ')}';
+  }
+
+  /// Zeiträume, die nach allen Anpassungen vom Worklog übrig bleiben.
+  List<TimeRange> _targetSegments(List<WorklogAdjustment> adjustments) {
+    var start = adjustments.first.original.started;
+    var end = adjustments.first.original.end;
+    final cuts = <TimeRange>[];
+
+    for (final adj in adjustments) {
+      final wl = adj.original;
+      final newStart = adj.newStart ?? wl.started;
+      final newEnd = newStart.add(adj.newDuration ?? wl.timeSpent);
+
+      switch (adj.type) {
+        case AdjustmentType.moveStart:
+          start = newStart;
+        case AdjustmentType.moveEnd:
+          end = newEnd;
+        case AdjustmentType.shortenBefore:
+          cuts.add(adj.pauseRange ?? TimeRange(newEnd, wl.end));
+        case AdjustmentType.shortenAfter:
+          cuts.add(adj.pauseRange ?? TimeRange(wl.started, newStart));
+        case AdjustmentType.split:
+          cuts.add(adj.pauseRange ?? TimeRange(newEnd, adj.splitSecondPart?.started ?? newEnd));
+        case AdjustmentType.delete:
+          cuts.add(adj.pauseRange ?? TimeRange(wl.started, wl.end));
+      }
+    }
+
+    if (!end.isAfter(start)) return const [];
+    return subtractIntervals(
+      WorkWindow(start, end),
+      cuts.map((c) => WorkWindow(c.start, c.end)).toList(),
+    ).map((w) => TimeRange(w.start, w.end)).toList();
+  }
+
   /// Prüft ob zwei Zeiten auf der gleichen Minute sind
   bool _isSameMinute(DateTime a, DateTime b) {
     return a.hour == b.hour && a.minute == b.minute;

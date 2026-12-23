@@ -11,6 +11,8 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'logic/date_utils.dart';
+import 'logic/duplicate_check.dart';
 import 'logic/worklog_builder.dart';
 import 'models/models.dart';
 import 'services/csv_parser.dart';
@@ -103,13 +105,7 @@ class AppState extends ChangeNotifier {
   /// Returns the effective selected dates based on the current mode
   Set<DateTime> get effectiveSelectedDates {
     if (dateSelectionRangeMode && range != null) {
-      final dates = <DateTime>{};
-      var d = range!.start;
-      while (!d.isAfter(range!.end)) {
-        dates.add(DateTime(d.year, d.month, d.day));
-        d = d.add(const Duration(days: 1));
-      }
-      return dates;
+      return calendarDaysInRange(range!.start, range!.end);
     } else {
       return selectedDates;
     }
@@ -135,6 +131,7 @@ class AppState extends ChangeNotifier {
       } catch (_) {}
     }
     _normalizeUrlsInSettings();
+    setNonMeetingHints(settings.nonMeetingHintsList);
 
     final tm = p.getString('themeMode');
     if (tm == 'dark') themeMode = ThemeMode.dark;
@@ -237,6 +234,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> savePrefs() async {
     _normalizeUrlsInSettings();
+    setNonMeetingHints(settings.nonMeetingHintsList);
     final p = await SharedPreferences.getInstance();
     await p.setString('settings', jsonEncode(settings.toJson()));
     await _saveThemePref();
@@ -434,104 +432,61 @@ class AppState extends ChangeNotifier {
     return out;
   }
 
-  bool _intervalsOverlap(
-    DateTime aStart,
-    DateTime aEnd,
-    DateTime bStart,
-    DateTime bEnd,
-  ) {
-    final latestStart = aStart.isAfter(bStart) ? aStart : bStart;
-    final earliestEnd = aEnd.isBefore(bEnd) ? aEnd : bEnd;
-    return earliestEnd.isAfter(latestStart);
-  }
+  // Tickets, auf die in dieser Sitzung gebucht wurde (siehe refreshDuplicateState)
+  final Set<String> _bookedIssueKeys = {};
 
-  void _applyDeltaToDrafts(
-    List<DraftLog> drafts,
-    List<JiraWorklog> worklogs,
-  ) {
-    for (final d in drafts) {
-      var state = DeltaState.newEntry;
+  /// Lädt die vorhandenen Worklogs aus Jira und markiert Duplikate/Überlappungen.
+  ///
+  /// Wirft, wenn Jira nicht vollständig antwortet. Ohne diese Daten ist nicht
+  /// erkennbar, was schon gebucht ist, also darf dann nicht gebucht werden.
+  Future<void> refreshDuplicateState(List<DraftLog> drafts) async {
+    _existingWorklogs = [];
+    final bookable = drafts.where((d) => !d.shouldSkipBooking).toList();
 
-      final sameIssueLogs = worklogs.where((w) => w.issueKey == d.issueKey).toList();
-
-      for (final w in sameIssueLogs) {
-        if (!_intervalsOverlap(d.start, d.end, w.started, w.end)) {
-          continue;
-        }
-
-        final durationDiff = (d.duration.inSeconds - w.timeSpent.inSeconds).abs();
-        final startDiffMinutes = d.start.difference(w.started).inMinutes.abs();
-
-        final isDurationClose = durationDiff <= 60; // ±1 min
-        final isStartClose = startDiffMinutes <= 5; // ±5 min
-
-        if (isDurationClose && isStartClose) {
-          state = DeltaState.duplicate;
-          break; // exakter Treffer reicht
-        } else {
-          // zumindest Überlappung
-          state = DeltaState.overlap;
-        }
+    if (deltaModeEnabled && bookable.isNotEmpty) {
+      final accountId = jiraAccountId;
+      if (!isJiraConfigured || accountId == null) {
+        throw StateError('Jira-Benutzer konnte nicht ermittelt werden');
       }
 
-      d.deltaState = state;
+      final service = DeleteModeService(
+        jiraApi: JiraApi(baseUrl: settings.jiraBaseUrl, email: settings.jiraEmail, apiToken: settings.jiraApiToken),
+        worklogApi: JiraWorklogApi(
+          baseUrl: settings.jiraBaseUrl,
+          email: settings.jiraEmail,
+          apiToken: settings.jiraApiToken,
+        ),
+        currentUserAccountId: accountId,
+      );
+
+      _existingWorklogs = await service.fetchMyWorklogs(
+        from: bookable.map((d) => d.start).reduce((a, b) => a.isBefore(b) ? a : b),
+        to: bookable.map((d) => d.end).reduce((a, b) => a.isAfter(b) ? a : b),
+        alsoCheckIssues: {...bookable.map((d) => d.issueKey), ..._bookedIssueKeys},
+      );
     }
+
+    updateDuplicateMarkers(drafts);
   }
 
-  Future<void> applyDeltaModeToDrafts(List<DraftLog> drafts) async {
-    // Wenn keine Drafts: alles zurücksetzen und gut
-    if (drafts.isEmpty) {
-      _existingWorklogs = [];
-      notifyListeners();
-      return;
-    }
+  /// Bewertet die Einträge neu gegen die zuletzt geladenen Worklogs, z.B. nach
+  /// einer Zeit- oder Ticketänderung.
+  void updateDuplicateMarkers(List<DraftLog> drafts) =>
+      markExistingWorklogs(drafts, deltaModeEnabled ? _existingWorklogs : const []);
 
-    // Wenn Delta-Mode aus oder Jira nicht sauber → alle als "neu" markieren
-    if (!deltaModeEnabled || !isJiraConfigured || jiraAccountId == null) {
-      _existingWorklogs = [];
-      _applyDeltaToDrafts(drafts, _existingWorklogs);
-      notifyListeners();
-      return;
-    }
-
-    // WIRKLICHER ZEITRAUM = Span deiner Drafts
-    final minStart = drafts.map((d) => d.start).reduce((a, b) => a.isBefore(b) ? a : b);
-    final maxEnd = drafts.map((d) => d.end).reduce((a, b) => a.isAfter(b) ? a : b);
-
-    final api = JiraWorklogApi(
-      baseUrl: settings.jiraBaseUrl,
-      email: settings.jiraEmail,
-      apiToken: settings.jiraApiToken,
-    );
-
-    final keys = drafts.map((d) => d.issueKey).toSet().toList();
-    final all = <JiraWorklog>[];
-
-    for (final key in keys) {
-      try {
-        final wls = await api.fetchWorklogsForIssue(issueKeyOrId: key);
-
-        // Nur Worklogs von dir, die in den Draft-Zeitraum fallen
-        final filtered = wls.where((w) {
-          if (w.authorAccountId != jiraAccountId) return false;
-
-          return _intervalsOverlap(
-            w.started,
-            w.end,
-            minStart,
-            maxEnd,
-          );
-        });
-
-        all.addAll(filtered);
-      } catch (_) {
-        // Fehler bei einem Issue ignorieren – Delta-Modus lieber "zu defensiv"
-      }
-    }
-
-    _existingWorklogs = all;
-    _applyDeltaToDrafts(drafts, all);
-    notifyListeners();
+  /// Merkt sich eine erfolgreiche Buchung, damit sie nicht erneut gesendet wird.
+  void registerBooked(DraftLog draft, String issueKey) {
+    _bookedIssueKeys.add(issueKey);
+    _existingWorklogs = [
+      ..._existingWorklogs,
+      JiraWorklog(
+        id: '',
+        issueKey: issueKey,
+        authorAccountId: jiraAccountId ?? '',
+        started: draft.start,
+        timeSpent: draft.duration,
+      ),
+    ];
   }
 
   /// Gibt für einen Meeting-Titel das passende Jira-Ticket zurück.
@@ -588,6 +543,27 @@ class _HomePageState extends State<HomePage> {
   bool _shownGitlabWarning = false;
   final Map<String, String> _issueOverrides = {}; // draftKey -> newKey
   String _draftKey(DraftLog d) => '${d.start.millisecondsSinceEpoch}-${d.end.millisecondsSinceEpoch}-${d.issueKey}';
+
+  /// Merkt sich die Ticketwahl für einen Eintrag. Der Schlüssel enthält das
+  /// ursprünglich berechnete Ticket, auch wenn mehrfach gewechselt wird.
+  void _setIssueOverride(DraftLog d, String newKey) {
+    final currentId = _draftKey(d);
+    final timePrefix = currentId.substring(0, currentId.length - d.issueKey.length);
+    final originId = _issueOverrides.entries
+        .firstWhere(
+          (e) => e.key.startsWith(timePrefix) && e.value == d.issueKey,
+          orElse: () => MapEntry(currentId, d.issueKey),
+        )
+        .key;
+
+    if (originId == '$timePrefix$newKey') {
+      _issueOverrides.remove(originId); // zurück zum ursprünglichen Ticket
+    } else {
+      _issueOverrides[originId] = newKey;
+    }
+    d.issueKey = newKey;
+    d.isManuallyModified = true;
+  }
 
   // Update Service
   final UpdateService _updateService = UpdateService();
@@ -1529,6 +1505,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _plannedList(BuildContext context, List<DraftLog> drafts) {
+    // Zeiten und Tickets sind hier editierbar, die Markierung muss mitziehen
+    context.read<AppState>().updateDuplicateMarkers(drafts);
+
     final settings = context.read<AppState>().settings;
     final jira = JiraApi(baseUrl: settings.jiraBaseUrl, email: settings.jiraEmail, apiToken: settings.jiraApiToken);
     final byDay = <String, List<DraftLog>>{};
@@ -1661,9 +1640,7 @@ class _HomePageState extends State<HomePage> {
                         onDelete: () => _deleteLog(w),
                         onTicketChanged: (newKey) {
                           setState(() {
-                            _issueOverrides[draftId] = newKey;
-                            w.issueKey = newKey;
-                            w.isManuallyModified = true;
+                            _setIssueOverride(w, newKey);
                             if (!_jiraSummaryCache.containsKey(newKey)) {
                               jira.fetchSummariesByKeys({newKey}).then((m) {
                                 if (m.isNotEmpty && mounted) {
@@ -1912,13 +1889,7 @@ class _HomePageState extends State<HomePage> {
           Set<DateTime> getDisplayDates() {
             if (isRangeMode) {
               if (rangeStart != null && rangeEnd != null) {
-                final dates = <DateTime>{};
-                var d = rangeStart!;
-                while (!d.isAfter(rangeEnd!)) {
-                  dates.add(DateTime(d.year, d.month, d.day));
-                  d = d.add(const Duration(days: 1));
-                }
-                return dates;
+                return calendarDaysInRange(rangeStart!, rangeEnd!);
               } else if (rangeStart != null) {
                 return {rangeStart!}; // Only start selected so far
               }
@@ -3822,6 +3793,8 @@ class _HomePageState extends State<HomePage> {
       apiToken: state.settings.jiraApiToken,
     );
 
+    final warnings = <String>[];
+
     setState(() {
       _busy = true;
       _log += 'Berechne…\n';
@@ -3898,12 +3871,19 @@ class _HomePageState extends State<HomePage> {
         int totalFetched = 0;
 
         for (final id in ids) {
-          final commits = await api.fetchCommits(
-            projectId: id,
-            since: lookbackStart,
-            until: until,
-            authorEmail: null, // clientseitig filtern
-          );
+          final List<GitlabCommit> commits;
+          try {
+            commits = await api.fetchCommits(
+              projectId: id,
+              since: lookbackStart,
+              until: until,
+              authorEmail: null, // clientseitig filtern
+            );
+          } catch (e) {
+            warnings.add('GitLab-Projekt $id konnte nicht geladen werden ($e). '
+                'Arbeitszeit kann dadurch auf dem falschen Ticket landen.');
+            continue;
+          }
           allFetched.addAll(commits);
           totalFetched += commits.length;
           perProject[id] = (perProject[id] ?? 0) + commits.length;
@@ -4213,7 +4193,13 @@ class _HomePageState extends State<HomePage> {
       }
     }
 
-      await state.applyDeltaModeToDrafts(allDrafts);
+      try {
+        await state.refreshDuplicateState(allDrafts);
+      } catch (e) {
+        warnings.add('Der Abgleich mit Jira ist fehlgeschlagen ($e). '
+            'Bereits gebuchte Einträge sind deshalb nicht markiert. '
+            'Vor dem Buchen wird der Abgleich wiederholt.');
+      }
 
       // Drafts direkt übernehmen, note NICHT mit Titeln anreichern
       setState(() {
@@ -4233,6 +4219,11 @@ class _HomePageState extends State<HomePage> {
         _tabIndex = 2; // Wechsle zu "Geplante Worklogs" Tab
         _busy = false;
       });
+    }
+
+    if (warnings.isNotEmpty) {
+      setState(() => _log += warnings.map((w) => 'WARNUNG: $w\n').join());
+      if (mounted) await _showErrorDialog('Bitte prüfen', warnings.join('\n\n'));
     }
   }
 
@@ -4367,8 +4358,31 @@ class _HomePageState extends State<HomePage> {
 
     setState(() {
       _busy = true;
-      _log += 'Sende an Jira…\n';
+      _log += 'Prüfe vorhandene Buchungen in Jira…\n';
     });
+
+    // Direkt vor dem Buchen neu abgleichen: Seit dem Berechnen können Tickets
+    // geändert oder Einträge gebucht worden sein.
+    try {
+      for (final d in _drafts) {
+        d.issueKey = _issueOverrides[_draftKey(d)] ?? d.issueKey;
+      }
+      await state.refreshDuplicateState(_drafts);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _log += 'FEHLER: Abgleich mit Jira fehlgeschlagen, nichts gebucht: $e\n';
+      });
+      await _showErrorDialog(
+        'Nichts gebucht',
+        'Die vorhandenen Buchungen konnten nicht aus Jira geladen werden. '
+            'Um Doppelbuchungen zu vermeiden, wurde nichts gesendet.\n\n$e',
+      );
+      return;
+    }
+    if (!mounted || !context.mounted) return;
+    setState(() => _log += 'Sende an Jira…\n');
 
     // Progress-Dialog mit ValueNotifier für Live-Updates
     final progressNotifier = ValueNotifier<(int, int, String)>((0, 1, 'Vorbereitung...'));
@@ -4475,12 +4489,13 @@ class _HomePageState extends State<HomePage> {
       }
 
       int ok = 0, fail = 0;
+      var totalBookedDuration = Duration.zero;
       final failures = <String>[];
       final total = draftsToSend.length;
 
       for (int i = 0; i < draftsToSend.length; i++) {
         final d = draftsToSend[i];
-        final key = _issueOverrides[_draftKey(d)] ?? d.issueKey;
+        final key = d.issueKey;
         final keyOrId = keyToId[key] ?? key;
         
         // Update progress
@@ -4504,6 +4519,8 @@ class _HomePageState extends State<HomePage> {
         );
         if (res.ok) {
           ok++;
+          totalBookedDuration += d.duration;
+          state.registerBooked(d, key);
           _log += 'OK (Jira) $key '
               '${DateFormat('dd.MM.yyyy').format(d.start)} '
               '${d.duration.inMinutes}m\n';
@@ -4517,11 +4534,7 @@ class _HomePageState extends State<HomePage> {
 
       final skippedCount = skippedDrafts.length;
       
-      // Berechne Gesamtzeit der erfolgreich gebuchten Worklogs
-      final totalBookedDuration = draftsToSend.fold<Duration>(
-        Duration.zero,
-        (sum, d) => sum + d.duration,
-      );
+      // Gesamtzeit der erfolgreich gebuchten Worklogs
       final totalHours = totalBookedDuration.inHours;
       final totalMinutes = totalBookedDuration.inMinutes.remainder(60);
       final totalTimeStr = '${totalHours}h ${totalMinutes.toString().padLeft(2, '0')}m';
@@ -4589,7 +4602,6 @@ class _HomePageState extends State<HomePage> {
       }
     } catch (e, st) {
       setState(() => _log += 'EXCEPTION beim Senden: $e\n$st\n');
-      if (context.mounted) Navigator.of(context).pop(); // Progress-Dialog schließen
       await _showErrorDialog('Buchen fehlgeschlagen', '$e');
     } finally {
       progressNotifier.dispose();

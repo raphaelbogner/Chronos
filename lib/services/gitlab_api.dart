@@ -30,6 +30,15 @@ class GitlabCommit {
   }
 }
 
+/// GitLab hat eine Anfrage mit einem Fehlerstatus beantwortet.
+class GitlabRequestException implements Exception {
+  GitlabRequestException(this.statusCode);
+  final int statusCode;
+
+  @override
+  String toString() => 'HTTP $statusCode';
+}
+
 class GitlabApi {
   GitlabApi({required this.baseUrl, required this.token});
   final String baseUrl;
@@ -42,6 +51,7 @@ class GitlabApi {
 
   /// Holt Commits eines Projekts innerhalb [since, until).
   /// Wenn [authorEmail] gesetzt ist, nutzt den Server-Filter (spart Bandbreite).
+  /// Wirft [GitlabRequestException], wenn GitLab einen Fehler meldet.
   Future<List<GitlabCommit>> fetchCommits({
     required String projectId,
     required DateTime since,
@@ -70,7 +80,7 @@ class GitlabApi {
       ).replace(queryParameters: qp);
 
       final res = await http.get(uri, headers: _headers);
-      if (res.statusCode != 200) break;
+      if (res.statusCode != 200) throw GitlabRequestException(res.statusCode);
 
       final list = jsonDecode(res.body) as List<dynamic>;
       if (list.isEmpty) break;

@@ -1,6 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
 
+/// Jira hat eine Anfrage mit einem Fehlerstatus beantwortet.
+class JiraRequestException implements Exception {
+  JiraRequestException(this.action, this.statusCode);
+  final String action;
+  final int statusCode;
+
+  @override
+  String toString() => '$action fehlgeschlagen (HTTP $statusCode)';
+}
+
 class JiraIssueLight {
   JiraIssueLight({required this.key, required this.summary});
   final String key;
@@ -78,36 +88,46 @@ class JiraApi {
     }
   }
 
-  /// Führt eine rohe JQL-Query aus und gibt eine Liste von Issue-Keys zurück
-  Future<List<String>> searchJql(String jql, {int maxResults = 100}) async {
+  /// Führt eine rohe JQL-Query aus und gibt alle gefundenen Issue-Keys zurück.
+  ///
+  /// Wirft [JiraRequestException], wenn Jira nicht (vollständig) antwortet: Eine
+  /// leere Liste würde sonst wie „nichts gebucht" aussehen.
+  Future<List<String>> searchJql(String jql, {int pageSize = 100}) async {
     if (baseUrl.isEmpty || email.isEmpty || apiToken.isEmpty) return const [];
 
-    final uri = Uri.parse(
-      '$_base/rest/api/3/search/jql?jql=${Uri.encodeQueryComponent(jql)}&fields=key&maxResults=$maxResults',
-    );
+    final keys = <String>[];
+    String? pageToken;
 
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
-      final req = await client.getUrl(uri);
-      req.headers.set(HttpHeaders.authorizationHeader, _auth);
-      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      final resp = await req.close().timeout(const Duration(seconds: 30));
-      
-      if (resp.statusCode < 200 || resp.statusCode >= 300) return const [];
+      do {
+        final uri = Uri.parse('$_base/rest/api/3/search/jql').replace(queryParameters: {
+          'jql': jql,
+          'fields': 'key',
+          'maxResults': '$pageSize',
+          if (pageToken != null) 'nextPageToken': pageToken,
+        });
+        final req = await client.getUrl(uri);
+        req.headers.set(HttpHeaders.authorizationHeader, _auth);
+        req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+        final resp = await req.close().timeout(const Duration(seconds: 30));
+        final body = await utf8.decodeStream(resp);
 
-      final body = await utf8.decodeStream(resp);
-      final json = jsonDecode(body) as Map<String, dynamic>;
-      final issues = (json['issues'] as List?) ?? const [];
-      
-      return issues.map((it) {
-        final m = it as Map<String, dynamic>;
-        return (m['key'] ?? '').toString();
-      }).where((k) => k.isNotEmpty).toList();
-    } catch (_) {
-      return const [];
+        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+          throw JiraRequestException('Jira-Suche', resp.statusCode);
+        }
+
+        final json = jsonDecode(body) as Map<String, dynamic>;
+        for (final it in (json['issues'] as List?) ?? const []) {
+          final key = ((it as Map<String, dynamic>)['key'] ?? '').toString();
+          if (key.isNotEmpty) keys.add(key);
+        }
+        pageToken = json['nextPageToken'] as String?;
+      } while (pageToken != null && pageToken.isNotEmpty);
     } finally {
       client.close(force: true);
     }
+    return keys;
   }
 
   // Optional: Keys → Summaries (ersetzt deinen Batch in main.dart)
