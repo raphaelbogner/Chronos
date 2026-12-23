@@ -70,6 +70,11 @@ jobs:
         run: flutter build linux --release
 
       # ------- Package je OS in ./dist -------
+      # Branch names may contain slashes, which are not allowed in file names.
+      - name: Choose file name suffix
+        shell: bash
+        run: echo "SUFFIX=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
+
       - name: Package Windows (zip)
         if: matrix.platform == 'windows'
         shell: pwsh
@@ -77,7 +82,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $src = "build/windows/x64/runner/Release"
           if (-not (Test-Path $src)) { $src = "build/windows/runner/Release" }  # ältere Layouts
-          Compress-Archive -Path "$src/*" -DestinationPath "dist/${{ github.event.repository.name }}-windows-${{ github.ref_name }}.zip"
+          Compress-Archive -Path "$src/*" -DestinationPath "dist/${{ github.event.repository.name }}-windows-${{ env.SUFFIX }}.zip"
 
       - name: Package macOS (.app zip)
         if: matrix.platform == 'macos'
@@ -88,14 +93,14 @@ jobs:
           if [ -z "$APP_PATH" ]; then
             echo "Kein .app gefunden in $APP_DIR" && exit 1
           fi
-          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_DIR/$APP_PATH" "dist/${{ github.event.repository.name }}-macos-${{ github.ref_name }}.zip"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_DIR/$APP_PATH" "dist/${{ github.event.repository.name }}-macos-${{ env.SUFFIX }}.zip"
 
       - name: Package Linux (tar.gz)
         if: matrix.platform == 'linux'
         run: |
           mkdir -p dist
           BUNDLE_DIR="build/linux/x64/release/bundle"
-          tar -C "$BUNDLE_DIR" -czf "dist/${{ github.event.repository.name }}-linux-${{ github.ref_name }}.tar.gz" .
+          tar -C "$BUNDLE_DIR" -czf "dist/${{ github.event.repository.name }}-linux-${{ env.SUFFIX }}.tar.gz" .
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
