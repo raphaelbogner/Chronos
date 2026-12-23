@@ -25,7 +25,8 @@ Ein kompaktes Flutter-Tool, das **Arbeitszeiten aus Timetac (CSV)** mit **Outloo
   - Liest Commits aus mehreren Projekten per **Personal Access Token**
   - Filtert auf Author/Committer-E-Mail(s)
   - Erkanntes Ticketpräfix am **Beginn** der Commit-Message: `KEY-123` oder `[KEY-123]`
-  - **Restzeit** (Arbeitszeit minus Meetings) wird über Commit-Wechsel chronologisch gesplittet
+  - **Restzeit** (Arbeitszeit minus Meetings) zählt zum Ticket des nächsten Commits am selben Tag
+  - Nach dem letzten Commit des Tages geht es mit dessen Ticket weiter, an Tagen ohne Commits mit dem letzten davor
 
 ### Worklog-Generierung
 
@@ -54,7 +55,8 @@ Ein kompaktes Flutter-Tool, das **Arbeitszeiten aus Timetac (CSV)** mit **Outloo
 
 ### Titel-Ersetzungsregeln
 
-- **Dynamische Meeting-Titel-Ersetzung** für wiederkehrende Meetings
+- **Vorschläge für Meeting-Titel**: Ersetzt wird nur, was du in den geplanten Worklogs auswählst
+- Eine Auswahl gilt für alle Termine mit demselben Titel
 - Trigger-Wort und mögliche Ersetzungen konfigurierbar
 - Originaltitel bleibt für Referenz erhalten
 
@@ -171,8 +173,8 @@ Unter Windows genügt **„Aus Outlook laden"**. Chronos liest dann die Termine 
 - Mehrere Regeln möglich, erste Treffer gewinnt
 
 ### Titel-Ersetzung
-- Trigger-Wörter mit alternativen Ersetzungen
-- Auswahl bei der Berechnung
+- Trigger-Wörter mit alternativen Titeln
+- Auswahl in den geplanten Worklogs
 
 ---
 

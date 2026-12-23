@@ -27,6 +27,11 @@ class UpdateInfo {
 class UpdateService extends ChangeNotifier {
   static const _repoOwner = 'raphaelbogner';
   static const _repoName = 'chronos';
+  static const releasesUrl = 'https://github.com/$_repoOwner/$_repoName/releases/latest';
+
+  /// Auf dem Mac darf sich die App wegen der Sandbox nicht selbst ersetzen,
+  /// dort wird nur der Download geöffnet.
+  static bool get canInstall => !Platform.isMacOS;
 
   UpdateInfo? _updateInfo;
   bool _isChecking = false;
@@ -241,7 +246,7 @@ class UpdateService extends ChangeNotifier {
         }
       }
     } else {
-      // Extract ZIP (Windows, macOS)
+      // Extract ZIP (Windows)
       final archive = ZipDecoder().decodeBytes(bytes);
       for (final file in archive) {
         final filename = file.name;
@@ -273,25 +278,6 @@ rmdir /s /q "${tempDir.path}"
 del "%~f0"
 ''';
       await updateScript.writeAsString(scriptContent);
-      return updateScript.path;
-    } else if (Platform.isMacOS) {
-      final updateScript = File('${appDir.path}${pathSep}update.sh');
-      final scriptContent = '''
-#!/bin/bash
-echo "Warte auf Beendigung der alten Version..."
-sleep 2
-echo "Installiere Update..."
-cp -R "${tempDir.path}/"* "${appDir.path}/"
-chmod +x "$exePath"
-echo "Starte neue Version..."
-open "$exePath"
-echo "Räume auf..."
-rm -rf "${tempDir.path}"
-rm -- "\$0"
-''';
-      await updateScript.writeAsString(scriptContent);
-      // Make script executable
-      await Process.run('chmod', ['+x', updateScript.path]);
       return updateScript.path;
     } else if (Platform.isLinux) {
       final updateScript = File('${appDir.path}${pathSep}update.sh');
@@ -326,7 +312,7 @@ rm -- "\$0"
         mode: ProcessStartMode.detached,
       );
     } else {
-      // macOS and Linux use bash
+      // Linux uses bash
       await Process.start(
         '/bin/bash',
         [scriptPath],

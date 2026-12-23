@@ -20,8 +20,14 @@ class DraftLog {
   String issueKey;
   String note;
   
-  /// Original-Meeting-Titel vor Ersetzung (null wenn keine Ersetzung stattfand)
+  /// Titel aus dem Kalender, nur gesetzt wenn es [titleSuggestions] gibt
   String? originalNote;
+
+  /// Alternative Titel zur Auswahl
+  List<String> titleSuggestions;
+
+  /// Ob der Titel ausgewählt oder von Hand geändert wurde
+  bool titleDecided;
 
   DeltaState deltaState;
 
@@ -33,6 +39,7 @@ class DraftLog {
   bool get isDuplicate => deltaState == DeltaState.duplicate;
   bool get isOverlap => deltaState == DeltaState.overlap;
   bool get isNew => deltaState == DeltaState.newEntry;
+  bool get hasOpenTitleSuggestion => titleSuggestions.isNotEmpty && !titleDecided && isNew;
   
   /// Ob dieser Eintrag beim Buchen übersprungen werden soll
   bool get shouldSkipBooking => isPause || isDoctorAppointment;
@@ -43,6 +50,8 @@ class DraftLog {
     required this.issueKey,
     required this.note,
     this.originalNote,
+    this.titleSuggestions = const [],
+    this.titleDecided = false,
     this.deltaState = DeltaState.newEntry,
     this.isManuallyModified = false,
     this.isPause = false,
@@ -55,6 +64,8 @@ class DraftLog {
         issueKey: issueKey,
         note: note,
         originalNote: originalNote,
+        titleSuggestions: titleSuggestions,
+        titleDecided: titleDecided,
         deltaState: deltaState,
         isManuallyModified: isManuallyModified,
         isPause: isPause,

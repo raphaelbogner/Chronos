@@ -13,6 +13,7 @@ class DraftLogTile extends StatefulWidget {
   final Function(String) onTicketChanged;
   final Function(DateTime start, DateTime end) onTimeChanged;
   final VoidCallback onDelete;
+  final void Function(String title) onTitleChosen;
   final Future<String?> Function() onPickTicket;
   final double? ticketWidth;
 
@@ -27,6 +28,7 @@ class DraftLogTile extends StatefulWidget {
     required this.onTicketChanged,
     required this.onTimeChanged,
     required this.onDelete,
+    required this.onTitleChosen,
     required this.onPickTicket,
     this.ticketWidth,
   });
@@ -49,10 +51,9 @@ class _DraftLogTileState extends State<DraftLogTile> {
   @override
   void didUpdateWidget(covariant DraftLogTile oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.draft != widget.draft) {
-      if (_noteCtrl.text != widget.draft.note) {
-        _noteCtrl.text = widget.draft.note;
-      }
+    // Der Titel kann sich auch von außen ändern (Vorschlag gewählt, Zeilen gemergt)
+    if (!_noteFocus.hasFocus && _noteCtrl.text != widget.draft.note) {
+      _noteCtrl.text = widget.draft.note;
     }
   }
 
@@ -69,6 +70,7 @@ class _DraftLogTileState extends State<DraftLogTile> {
       if (widget.draft.note != _noteCtrl.text) {
         widget.draft.note = _noteCtrl.text;
         widget.draft.isManuallyModified = true;
+        widget.draft.titleDecided = true;
         widget.onChanged();
       }
     }
@@ -220,7 +222,7 @@ class _DraftLogTileState extends State<DraftLogTile> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   // Original title (if replaced) - small and crossed out
-                  if (d.originalNote != null)
+                  if (d.originalNote != null && d.originalNote != d.note)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 2),
                       child: Text(
@@ -254,6 +256,22 @@ class _DraftLogTileState extends State<DraftLogTile> {
               ),
             ),
             
+            if (d.titleSuggestions.isNotEmpty)
+              PopupMenuButton<String>(
+                tooltip: d.titleDecided ? 'Titel ändern' : 'Titelvorschlag auswählen',
+                icon: Icon(
+                  Icons.auto_awesome,
+                  size: 18,
+                  color: d.hasOpenTitleSuggestion ? Theme.of(context).colorScheme.primary : Colors.grey,
+                ),
+                onSelected: widget.onTitleChosen,
+                itemBuilder: (_) => [
+                  for (final title in d.titleSuggestions) PopupMenuItem(value: title, child: Text(title)),
+                  const PopupMenuDivider(),
+                  PopupMenuItem(value: d.originalNote!, child: Text('Original behalten: ${d.originalNote}')),
+                ],
+              ),
+
             // Context Menu Button (Alternative to right click)
             IconButton(
               icon: const Icon(Icons.more_vert, size: 18),

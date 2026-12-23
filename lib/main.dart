@@ -11,6 +11,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'logic/commit_assignment.dart';
 import 'logic/date_utils.dart';
 import 'logic/duplicate_check.dart';
 import 'logic/ticket_parser.dart';
@@ -550,14 +551,6 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _CT {
-  _CT(this.at, this.ticket, this.projectId, this.msgFirstLine);
-  DateTime at;
-  String ticket;
-  String projectId;
-  String msgFirstLine;
-}
-
 class _HomePageState extends State<HomePage> {
   bool _busy = false;
   String _log = '';
@@ -590,6 +583,9 @@ class _HomePageState extends State<HomePage> {
     d.issueKey = newKey;
     d.isManuallyModified = true;
   }
+
+  /// Bestätigte Meeting-Titel (Original → Auswahl), gelten auch beim nächsten Berechnen
+  final Map<String, String> _titleChoices = {};
 
   // Update Service
   final UpdateService _updateService = UpdateService();
@@ -634,18 +630,18 @@ class _HomePageState extends State<HomePage> {
     }).toList();
   }
 
-  List<_CT> _sortedCommitsWithTickets(List<GitlabCommit> commits) {
-    final out = <_CT>[];
+  List<TicketCommit> _sortedCommitsWithTickets(List<GitlabCommit> commits) {
+    final out = <TicketCommit>[];
     for (final c in commits) {
       final t = ticketFromCommit(c.message, projectKeys: context.read<AppState>().jiraProjectKeys);
       if (t == null) continue;
-      out.add(_CT(c.createdAt, t, c.projectId, _firstLine(c.message)));
+      out.add(TicketCommit(at: c.createdAt, ticket: t, projectId: c.projectId, title: _firstLine(c.message)));
     }
     out.sort((a, b) => a.at.compareTo(b.at));
     return out;
   }
 
-  void _logCommitsForDay(DateTime day, List<_CT> ordered, void Function(String) log) {
+  void _logCommitsForDay(DateTime day, List<TicketCommit> ordered, void Function(String) log) {
     final ds = DateTime(day.year, day.month, day.day);
     final de = ds.add(const Duration(days: 1));
     final list = ordered.where((c) => !c.at.isBefore(ds) && c.at.isBefore(de)).toList();
@@ -655,22 +651,8 @@ class _HomePageState extends State<HomePage> {
     }
     log('  Commits:\n');
     for (final c in list) {
-      log('    ${DateFormat('HH:mm').format(c.at)}  [${c.ticket}]  (Proj ${c.projectId})  ${c.msgFirstLine}\n');
+      log('    ${DateFormat('HH:mm').format(c.at)}  [${c.ticket}]  (Proj ${c.projectId})  ${c.title}\n');
     }
-  }
-
-  String? _lastTicketBefore(List<_CT> ordered, DateTime t) {
-    int lo = 0, hi = ordered.length - 1, idx = -1;
-    while (lo <= hi) {
-      final mid = (lo + hi) >> 1;
-      if (ordered[mid].at.isAfter(t)) {
-        hi = mid - 1;
-      } else {
-        idx = mid;
-        lo = mid + 1;
-      }
-    }
-    return idx >= 0 ? ordered[idx].ticket : null;
   }
 
   /// Resolve Overlaps by "Punch Hole": Later (or more specific) meetings overwrite earlier ones.
@@ -722,55 +704,34 @@ class _HomePageState extends State<HomePage> {
 
   List<DraftLog> _assignRestPiecesByCommits({
     required List<WorkWindow> pieces,
-    required List<_CT> ordered,
+    required List<TicketCommit> ordered,
     required String note,
     required void Function(String) log,
   }) {
+    final hhmm = DateFormat('HH:mm');
     final drafts = <DraftLog>[];
-
-    for (final piece in pieces) {
-      DateTime segStart = piece.start;
-      final segEndTotal = piece.end;
-
-      String? currentTicket = _lastTicketBefore(ordered, piece.start);
-      if (currentTicket == null) {
-        final next = ordered.firstWhere(
-          (c) => !c.at.isBefore(piece.start),
-          orElse: () => _CT(DateTime.fromMillisecondsSinceEpoch(0), '', '', ''),
-        );
-        if (next.ticket.isNotEmpty) {
-          currentTicket = next.ticket;
-          if (next.at.isAfter(segStart) && next.at.isBefore(segEndTotal)) {
-            log('    ↳ Forward-Fill bis ${DateFormat('HH:mm').format(next.at)} mit [$currentTicket]\n');
-          }
-        }
-      }
-
-      if (currentTicket == null) {
-        log('    ⚠ Keine passenden Commits – Arbeit ${DateFormat('HH:mm').format(piece.start)}–${DateFormat('HH:mm').format(piece.end)} wird ausgelassen\n');
-        continue;
-      }
-
-      final inside = ordered.where((c) => c.at.isAfter(piece.start) && c.at.isBefore(piece.end)).toList();
-
-      for (final c in inside) {
-        if (c.ticket != currentTicket) {
-          if (c.at.isAfter(segStart)) {
-            drafts.add(DraftLog(start: segStart, end: c.at, issueKey: currentTicket!, note: note));
-            log('    Arbeit ${DateFormat('HH:mm').format(segStart)}–${DateFormat('HH:mm').format(c.at)} → [$currentTicket] (Commit ${DateFormat('HH:mm').format(c.at)})\n');
-          }
-          currentTicket = c.ticket;
-          segStart = c.at;
-        }
-      }
-
-      if (segEndTotal.isAfter(segStart)) {
-        drafts.add(DraftLog(start: segStart, end: segEndTotal, issueKey: currentTicket!, note: note));
-        log('    Arbeit ${DateFormat('HH:mm').format(segStart)}–${DateFormat('HH:mm').format(segEndTotal)} → [$currentTicket]\n');
-      }
+    for (final (:start, :end, :ticket) in assignWorkToCommits(pieces, ordered)) {
+      if (ticket == null) continue;
+      drafts.add(DraftLog(start: start, end: end, issueKey: ticket, note: note));
+      log('    Arbeit ${hhmm.format(start)}–${hhmm.format(end)} → [$ticket]\n');
     }
-
     return drafts;
+  }
+
+  /// Übernimmt einen Titel für alle Einträge desselben Meetings.
+  void _chooseTitle(DraftLog draft, String title) {
+    final original = draft.originalNote;
+    final before = draft.note;
+    if (original == null) return;
+    setState(() {
+      _titleChoices[original] = title;
+      for (final d in {..._drafts, ..._originalDrafts}) {
+        if (d.originalNote != original) continue;
+        if (d != draft && d.titleDecided && d.note != before) continue; // eigener Text bleibt
+        d.note = title;
+        d.titleDecided = true;
+      }
+    });
   }
 
   // ---------- UI ----------
@@ -1014,6 +975,18 @@ class _HomePageState extends State<HomePage> {
             Text('Neue Version: v${info.latestVersion}'),
             Text('Aktuelle Version: v${info.currentVersion}'),
             const SizedBox(height: 16),
+            if (!UpdateService.canInstall) ...[
+              const SizedBox(
+                width: 400,
+                child: Text(
+                  'So geht das Update auf dem Mac:\n'
+                  '1. Herunterladen und die ZIP-Datei öffnen\n'
+                  '2. Chronos beenden\n'
+                  '3. Die neue Chronos-App über die alte ziehen und „Ersetzen" wählen',
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
             if (info.releaseNotes.isNotEmpty) ...[
               const Text('Release Notes:', style: TextStyle(fontWeight: FontWeight.bold)),
               const SizedBox(height: 8),
@@ -1045,13 +1018,21 @@ class _HomePageState extends State<HomePage> {
           ),
           FilledButton(
             onPressed: () => Navigator.of(c).pop(true),
-            child: const Text('Jetzt updaten'),
+            child: Text(UpdateService.canInstall ? 'Jetzt updaten' : 'Herunterladen'),
           ),
         ],
       ),
     );
 
     if (confirmed != true || !mounted) return;
+
+    if (!UpdateService.canInstall) {
+      final url = info.downloadUrl.isEmpty ? UpdateService.releasesUrl : info.downloadUrl;
+      if (!await launchUrl(Uri.parse(url)) && mounted) {
+        await _showErrorDialog('Download konnte nicht geöffnet werden', 'Bitte öffne im Browser:\n$url');
+      }
+      return;
+    }
 
     // Show progress dialog
     showDialog(
@@ -1268,22 +1249,12 @@ class _HomePageState extends State<HomePage> {
     final half = Duration(minutes: (duration.inMinutes / 2).round());
     final mid = log.start.add(half);
 
-    final part1 = DraftLog(
-      start: log.start,
-      end: mid,
-      issueKey: log.issueKey,
-      note: log.note,
-      deltaState: log.deltaState,
-      isManuallyModified: true,
-    );
-    final part2 = DraftLog(
-      start: mid,
-      end: log.end,
-      issueKey: log.issueKey,
-      note: log.note,
-      deltaState: log.deltaState,
-      isManuallyModified: true,
-    );
+    final part1 = log.copy()
+      ..end = mid
+      ..isManuallyModified = true;
+    final part2 = log.copy()
+      ..start = mid
+      ..isManuallyModified = true;
 
     setState(() {
       final idx = _drafts.indexOf(log);
@@ -1311,6 +1282,7 @@ class _HomePageState extends State<HomePage> {
           prev.end = log.end;
           if (prev.note != log.note) {
             prev.note = '${prev.note} | ${log.note}';
+            prev.titleDecided = true;
           }
           prev.isManuallyModified = true;
           _drafts.removeAt(idx);
@@ -1326,6 +1298,7 @@ class _HomePageState extends State<HomePage> {
           log.end = next.end;
           if (log.note != next.note) {
             log.note = '${log.note} | ${next.note}';
+            log.titleDecided = true;
           }
           log.isManuallyModified = true;
           _drafts.removeAt(idx + 1);
@@ -1476,6 +1449,8 @@ class _HomePageState extends State<HomePage> {
         return dateA.compareTo(dateB);
       });
 
+    final openTitles = drafts.where((d) => d.hasOpenTitleSuggestion).length;
+
     // Berechne maximale Ticket-Breite basierend auf der längsten Ticket-Nummer
     final maxTicketLength = drafts.fold<int>(0, (max, d) => d.issueKey.length > max ? d.issueKey.length : max);
     // Monospace-Schrift: ca. 8.5px pro Zeichen + etwas Puffer
@@ -1498,6 +1473,19 @@ class _HomePageState extends State<HomePage> {
           ),
           const SizedBox(height: 8),
           _deltaLegend(),
+          if (openTitles > 0) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                const Icon(Icons.auto_awesome, size: 16),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text('$openTitles Meeting(s) mit Titelvorschlag. '
+                      'Ohne deine Auswahl wird der Originaltitel gebucht.'),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 16),
           for (final day in dayKeys) ...[
             Builder(builder: (context) {
@@ -1590,6 +1578,7 @@ class _HomePageState extends State<HomePage> {
                         onMerge: (up) => _mergeLog(w, up),
                         onTimeChanged: (s, e) => _updateLogTime(w, s, e),
                         onDelete: () => _deleteLog(w),
+                        onTitleChosen: (title) => _chooseTitle(w, title),
                         onTicketChanged: (newKey) {
                           setState(() {
                             _setIssueOverride(w, newKey);
@@ -3521,7 +3510,8 @@ class _HomePageState extends State<HomePage> {
                                     children: [
                                       sectionTitle(ctx, 'Titel-Ersetzung (für Förderung)'),
                                       const Text(
-                                        'Das Trigger-Wort wird zufällig durch eine der Alternativen ersetzt. '
+                                        'Enthält ein Meeting-Titel das Trigger-Wort, schlägt Chronos die Alternativen vor. '
+                                        'Ersetzt wird nur, was du in den geplanten Worklogs auswählst. '
                                         'Z.B. "Abstimmung" → "Technische Abstimmung"',
                                       ),
                                       const SizedBox(height: 8),
@@ -3880,7 +3870,7 @@ class _HomePageState extends State<HomePage> {
       final until = rangeEnd.add(const Duration(days: 1));
       final authorEmails = _emailsFromSettings(s);
 
-      List<_CT> ordered = [];
+      List<TicketCommit> ordered = [];
       state.gitlabCommits = [];
 
       if (!s.noGitlabAccount && s.gitlabBaseUrl.isNotEmpty && s.gitlabToken.isNotEmpty && s.gitlabProjectIds.isNotEmpty) {
@@ -3986,20 +3976,23 @@ class _HomePageState extends State<HomePage> {
               final s1 = e.start.isAfter(w.start) ? e.start : w.start;
               final e1 = e.end.isBefore(w.end) ? e.end : w.end;
               if (e1.isAfter(s1)) {
-                final titleSuffix = titleText.isEmpty ? '' : '– $titleText';
-                final noteText = 'Meeting $titleSuffix';
-                
-                // Titel-Ersetzung anwenden
-                final titleRules = state.settings.titleReplacementRules;
-                final (:newTitle, :originalTitle) = TitleReplacementService.applyReplacement(noteText, titleRules);
-                
+                String noteFor(String title) => 'Meeting ${title.isEmpty ? '' : '– $title'}';
+                final noteText = noteFor(titleText);
+                final suggestions = TitleReplacementService.suggestionsFor(
+                  titleText,
+                  state.settings.titleReplacementRules,
+                );
+                final chosen = _titleChoices[noteText];
+
                 meetingDrafts.add(
                   DraftLog(
                     start: s1,
                     end: e1,
                     issueKey: issueKeyForMeeting,
-                    note: newTitle,
-                    originalNote: originalTitle,
+                    note: suggestions.isEmpty ? noteText : chosen ?? noteText,
+                    originalNote: suggestions.isEmpty ? null : noteText,
+                    titleSuggestions: suggestions.map(noteFor).toList(),
+                    titleDecided: chosen != null,
                   ),
                 );
               }
@@ -4168,16 +4161,7 @@ class _HomePageState extends State<HomePage> {
           final id = _draftKey(d);
           final overridden = _issueOverrides[id];
           if (overridden != null && overridden.trim().isNotEmpty && overridden != d.issueKey) {
-            return DraftLog(
-              start: d.start, 
-              end: d.end, 
-              issueKey: overridden, 
-              note: d.note,
-              isPause: d.isPause,
-              isDoctorAppointment: d.isDoctorAppointment,
-              isManuallyModified: d.isManuallyModified,
-              deltaState: d.deltaState,
-            );
+            return d.copy()..issueKey = overridden;
           }
           return d;
         }).toList();

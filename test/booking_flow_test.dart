@@ -63,7 +63,11 @@ void main() {
     expect(done(), isTrue, reason: 'Erwarteter Zustand wurde nicht erreicht');
   }
 
-  Future<void> openAndCalculate(WidgetTester tester) async {
+  Future<void> openAndCalculate(
+    WidgetTester tester, {
+    List<String> meetings = const ['Review'],
+    List<TitleReplacementRule> titleRules = const [],
+  }) async {
     HttpOverrides.global = null; // flutter_test blockiert sonst echte Verbindungen
     SharedPreferences.setMockInitialValues({});
     tester.view.physicalSize = const Size(1800, 1400);
@@ -81,6 +85,7 @@ void main() {
         meetingIssueKey: 'MEET-1',
         fallbackIssueKey: 'WORK-1',
         noGitlabAccount: true,
+        titleReplacementRules: titleRules,
       );
       expect(await state.validateJiraCredentials(), isTrue);
       expect(await state.validateGitlabCredentials(), isTrue);
@@ -93,7 +98,8 @@ void main() {
       TimetacRow(description: '', date: day, start: at(8), end: at(16), duration: const Duration(hours: 8)),
     ];
     state.icsEvents = [
-      IcsEvent(start: at(9), end: at(10), summary: 'Review', allDay: false, attendeeCount: 3),
+      for (final (i, title) in meetings.indexed)
+        IcsEvent(start: at(9 + 2 * i), end: at(10 + 2 * i), summary: title, allDay: false, attendeeCount: 3),
     ];
 
     await tester.pumpWidget(ChangeNotifierProvider.value(value: state, child: const MaterialApp(home: HomePage())));
@@ -122,6 +128,32 @@ void main() {
 
     await book(tester, 'Keine Buchungen vorgenommen');
     expect(jira.bookings, 3);
+  });
+
+  testWidgets('meeting titles only change after being chosen', (tester) async {
+    await openAndCalculate(
+      tester,
+      meetings: ['Abstimmung A', 'Abstimmung A', 'Abstimmung B'],
+      titleRules: [
+        TitleReplacementRule(triggerWord: 'Abstimmung', replacements: ['Konzept', 'Analyse']),
+        TitleReplacementRule(triggerWord: 'Meeting', replacements: ['Projektmeeting']),
+      ],
+    );
+    expect(find.text('Meeting – Abstimmung A'), findsNWidgets(2));
+    expect(find.textContaining('3 Meeting(s) mit Titelvorschlag'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Titelvorschlag auswählen').first);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Projektmeeting'), findsNothing); // Präfix „Meeting –" zählt nicht
+    await tester.tap(find.text('Meeting – Analyse A'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(TextField, 'Meeting – Analyse A'), findsNWidgets(2));
+    expect(find.textContaining('1 Meeting(s) mit Titelvorschlag'), findsOneWidget);
+
+    await book(tester, 'Buchen erfolgreich');
+    final comments = [for (final w in jira.worklogs['MEET-1']!) jsonEncode(w['comment'])];
+    expect(comments.where((c) => c.contains('Analyse A')), hasLength(2));
+    expect(comments.where((c) => c.contains('Abstimmung B')), hasLength(1));
   });
 
   testWidgets('nothing is booked when existing worklogs cannot be read', (tester) async {
