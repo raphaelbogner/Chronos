@@ -39,9 +39,13 @@ class FakeServer {
       final path = req.uri.path;
       Object body = {};
       if (path.endsWith('/repository/commits')) {
-        final page = int.parse(req.uri.queryParameters['page']!);
-        final size = int.parse(req.uri.queryParameters['per_page']!);
-        body = commits.skip((page - 1) * size).take(size).toList();
+        // Wie das echte GitLab mit all=true: jede Seite liefert dieselben neuesten Commits
+        final query = req.uri.queryParameters;
+        final since = DateTime.parse(query['since']!), until = DateTime.parse(query['until']!);
+        body = commits.where((c) {
+          final at = DateTime.parse(c['committed_date'] as String);
+          return !at.isBefore(since) && !at.isAfter(until);
+        }).take(int.parse(query['per_page']!)).toList();
       } else if (path.endsWith('projects')) {
         if (refuseToken) req.response.statusCode = 401;
         final page = int.parse(req.uri.queryParameters['page']!);

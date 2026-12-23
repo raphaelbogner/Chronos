@@ -1391,7 +1391,6 @@ class _HomePageState extends State<HomePage> {
               projectId: id,
               since: lookbackStart,
               until: until,
-              authorEmail: null, // clientseitig filtern
             );
           } catch (e) {
             warnings.add('GitLab-Projekt ${s.gitlabProjectNames[id] ?? id} konnte nicht geladen werden ($e). '
@@ -1418,6 +1417,18 @@ class _HomePageState extends State<HomePage> {
 
         ordered = _sortedCommitsWithTickets(filtered);
         _log += 'Commits mit Ticket-Präfix (nach Filter): ${ordered.length}\n';
+
+        final months = countCommitsByMonth(
+          csvDays.where((d) => state.workWindowsForDay(d).isNotEmpty),
+          loaded: allFetched.map((c) => c.createdAt),
+          own: filtered.map((c) => c.createdAt),
+          withTicket: ordered.map((c) => c.at),
+        );
+        for (final m in months) {
+          _log += '  • ${m.name}: ${m.loaded} geladen, ${m.own} eigene, ${m.withTicket} mit Ticket\n';
+        }
+        final missingCommits = missingCommitsWarning(months);
+        if (missingCommits != null) warnings.add(missingCommits);
       } else {
         _log += 'GitLab deaktiviert – kein Commit-basiertes Routing.\n';
       }

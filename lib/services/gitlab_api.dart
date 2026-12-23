@@ -1,4 +1,6 @@
 // lib/services/gitlab_api.dart  🆕 NEU: GitLab API + Commit-Modell
+import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 import 'package:http/http.dart' as http;
@@ -65,40 +67,64 @@ class GitlabApi {
         'Accept': 'application/json',
       };
 
+  // Höchstens so viele Anfragen gleichzeitig
+  var _freeSlots = 6;
+  final _waiting = Queue<Completer<void>>();
+
   /// Fragt [uri] ab und wartet, falls GitLab gerade zu viele Anfragen bekommt.
   Future<http.Response> _get(Uri uri) async {
-    for (var attempt = 0;; attempt++) {
-      final res = await http.get(uri, headers: _headers).timeout(const Duration(seconds: 60));
-      final wait = retryDelay(res.statusCode, res.headers['retry-after'], attempt);
-      if (wait == null) return res;
-      await Future<void>.delayed(wait);
+    if (_freeSlots > 0) {
+      _freeSlots--;
+    } else {
+      final turn = Completer<void>();
+      _waiting.add(turn);
+      await turn.future;
+    }
+    try {
+      for (var attempt = 0;; attempt++) {
+        final res = await http.get(uri, headers: _headers).timeout(const Duration(seconds: 60));
+        final wait = retryDelay(res.statusCode, res.headers['retry-after'], attempt);
+        if (wait == null) return res;
+        await Future<void>.delayed(wait);
+      }
+    } finally {
+      _waiting.isEmpty ? _freeSlots++ : _waiting.removeFirst().complete();
     }
   }
 
-  /// Holt Commits eines Projekts innerhalb [since, until).
-  /// Wenn [authorEmail] gesetzt ist, nutzt den Server-Filter (spart Bandbreite).
+  /// Holt die Commits aller Zweige eines Projekts von [since] bis [until].
+  ///
+  /// Mit `all=true` liefert GitLab auf jeder Seite dieselben neuesten Commits.
+  /// Deshalb wird nicht geblättert, sondern der Zeitraum so lange geteilt, bis
+  /// jeder Teil auf eine Seite passt.
   /// Wirft [GitlabRequestException], wenn GitLab einen Fehler meldet.
   Future<List<GitlabCommit>> fetchCommits({
     required String projectId,
     required DateTime since,
     required DateTime until,
-    String? authorEmail,
     int perPage = 100,
   }) async {
-    final list = await _getAll(
-      'projects/${Uri.encodeComponent(projectId)}/repository/commits',
-      {
-        'since': since.toUtc().toIso8601String(),
-        'until': until.toUtc().toIso8601String(),
-        'all': 'true',
-        if (authorEmail != null && authorEmail.trim().isNotEmpty) 'author_email': authorEmail.trim(),
-      },
-      perPage: perPage,
-    );
+    const parts = 4;
+    final path = 'projects/${Uri.encodeComponent(projectId)}/repository/commits';
+    final found = <String, Map<String, dynamic>>{};
+
+    Future<void> load(DateTime from, DateTime to) async {
+      final query = {'since': from.toIso8601String(), 'until': to.toIso8601String(), 'all': 'true'};
+      final seconds = to.difference(from).inSeconds;
+      final canSplit = seconds >= parts;
+      final list = await _getAll(path, query, perPage: perPage, maxPages: canSplit ? 1 : null);
+      for (final m in list.cast<Map<String, dynamic>>()) {
+        found[m['id'].toString()] = m;
+      }
+      if (!canSplit || list.length < perPage) return;
+      DateTime cut(int i) => i == parts ? to : from.add(Duration(seconds: seconds * i ~/ parts));
+      await Future.wait([for (var i = 0; i < parts; i++) load(cut(i), cut(i + 1))]);
+    }
+
+    await load(since.toUtc(), until.toUtc());
 
     final out = <GitlabCommit>[];
-    for (final it in list) {
-      final m = it as Map<String, dynamic>;
+    for (final m in found.values) {
       final msg = (m['message'] ?? '').toString();
       // bevorzugt committed_date → sonst created_at → sonst authored_date
       final tsRaw = (m['committed_date'] ?? m['created_at'] ?? m['authored_date'] ?? '').toString();
@@ -167,9 +193,15 @@ class GitlabApi {
     }
   }
 
-  /// Liest alle Seiten einer Liste.
-  Future<List<dynamic>> _getAll(String path, Map<String, String> query, {int perPage = 100}) async {
+  /// Liest alle Seiten einer Liste, höchstens [maxPages].
+  Future<List<dynamic>> _getAll(
+    String path,
+    Map<String, String> query, {
+    int perPage = 100,
+    int? maxPages,
+  }) async {
     final out = <dynamic>[];
+    final seen = <Object?>{};
     var page = 1;
 
     while (true) {
@@ -179,8 +211,10 @@ class GitlabApi {
       if (res.statusCode != 200) throw GitlabRequestException(res.statusCode);
 
       final list = jsonDecode(res.body) as List<dynamic>;
-      if (list.isEmpty) break;
-      out.addAll(list);
+      final fresh = [for (final m in list) if (seen.add((m as Map)['id'])) m];
+      if (fresh.isEmpty) break; // zu Ende, oder GitLab wiederholt dieselbe Seite
+      out.addAll(fresh);
+      if (page == maxPages) break;
 
       // Case-insensitive, Link-Header-Fallback, und Fallback auf perPage
       String? nextPage = res.headers.entries

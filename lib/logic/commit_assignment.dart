@@ -1,5 +1,7 @@
 // lib/logic/commit_assignment.dart
 
+import 'package:intl/intl.dart';
+
 import 'worklog_builder.dart';
 
 /// Ein Commit, dem ein Jira-Ticket zugeordnet werden konnte.
@@ -15,6 +17,50 @@ class TicketCommit {
 /// Arbeitszeit samt Ticket. `ticket` ist null, wenn es gar keine Commits gibt.
 /// `fromOtherDay`: am selben Tag gab es keinen Commit, das Ticket ist geraten.
 typedef AssignedWork = ({DateTime start, DateTime end, String? ticket, bool fromOtherDay});
+
+typedef CommitMonth = ({String name, int loaded, int own, int withTicket});
+
+/// Zählt die Commits je Monat der [days]: alle, die eigenen und davon die mit Ticket.
+List<CommitMonth> countCommitsByMonth(
+  Iterable<DateTime> days, {
+  required Iterable<DateTime> loaded,
+  required Iterable<DateTime> own,
+  required Iterable<DateTime> withTicket,
+}) {
+  Map<(int, int), int> count(Iterable<DateTime> dates) {
+    final result = <(int, int), int>{};
+    for (final d in dates) {
+      result.update((d.year, d.month), (n) => n + 1, ifAbsent: () => 1);
+    }
+    return result;
+  }
+
+  final (all, mine, tickets) = (count(loaded), count(own), count(withTicket));
+  return [
+    for (final month in {for (final d in days) (d.year, d.month)})
+      (
+        name: DateFormat('MMMM yyyy', 'de_DE').format(DateTime(month.$1, month.$2)),
+        loaded: all[month] ?? 0,
+        own: mine[month] ?? 0,
+        withTicket: tickets[month] ?? 0,
+      ),
+  ];
+}
+
+/// Warnung für Monate ganz ohne eigene Commits mit Ticket, sonst `null`.
+String? missingCommitsWarning(List<CommitMonth> months) {
+  final missing = months.where((m) => m.withTicket == 0).toList();
+  if (missing.isEmpty) return null;
+  String reason(CommitMonth m) => m.loaded == 0
+      ? 'keine Commits in den gewählten Projekten'
+      : m.own == 0
+          ? '${m.loaded} Commits, aber keiner mit deiner Author-E-Mail'
+          : '${m.own} eigene Commits, aber keiner mit Ticketnummer';
+  return 'Für diese Monate gibt es keine eigenen Commits mit Ticket:\n'
+      '${missing.map((m) => '• ${m.name}: ${reason(m)}').join('\n')}\n'
+      'Die Arbeitszeit bekommt dort nur ein geratenes Ticket. Prüfe unter Einstellungen → GitLab '
+      'die Projekte und die Author-E-Mail.';
+}
 
 /// Verteilt Arbeitszeit auf die Tickets der Commits.
 ///

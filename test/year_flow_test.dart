@@ -148,8 +148,10 @@ void main() {
   });
 }
 
+var _commits = 0;
+
 Map<String, dynamic> _commit(String ticket, String author, DateTime at) => {
-      'id': '$ticket-$at',
+      'id': '${_commits++}',
       'message': '$ticket Änderung',
       'author_email': author,
       'committed_date': at.toUtc().toIso8601String(),
