@@ -1,0 +1,1847 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import 'package:provider/provider.dart';
+
+import '../logic/commit_assignment.dart';
+import '../logic/date_utils.dart';
+import '../logic/draft_builder.dart';
+import '../logic/draft_editing.dart';
+import '../logic/ticket_parser.dart';
+import '../logic/worklog_builder.dart';
+import '../models/models.dart';
+import '../services/csv_parser.dart';
+import '../services/delete_mode_service.dart';
+import '../services/gitlab_api.dart';
+import '../services/ics_parser.dart';
+import '../services/jira_adjustment_service.dart';
+import '../services/jira_api.dart';
+import '../services/jira_worklog_api.dart';
+import '../services/outlook_calendar.dart';
+import '../services/time_comparison_service.dart';
+import '../services/timetac_downloads.dart';
+import '../services/update_service.dart';
+import '../state/app_state.dart';
+import '../widgets/draft_log_tile.dart';
+import '../widgets/insert_divider.dart';
+import '../widgets/preview_table.dart';
+import '../widgets/week_overview.dart';
+import 'comparison_dialogs.dart';
+import 'day_picker_dialog.dart';
+import 'delete_mode_screen.dart';
+import 'issue_picker_dialog.dart';
+import 'message_dialog.dart';
+import 'preview_utils.dart';
+import 'settings_dialog.dart';
+import 'update_dialog.dart';
+
+class HomePage extends StatefulWidget {
+  const HomePage({super.key});
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  bool _busy = false;
+  String _log = '';
+  List<DraftLog> _drafts = [];
+  List<DraftLog> _originalDrafts = []; // Backup for reset
+  Map<String, String> _jiraSummaryCache = {};
+  int _tabIndex = 1;
+
+  bool _shownGitlabWarning = false;
+  final Map<String, String> _issueOverrides = {}; // draftKey -> newKey
+  String _draftKey(DraftLog d) => '${d.start.millisecondsSinceEpoch}-${d.end.millisecondsSinceEpoch}-${d.issueKey}';
+
+  /// Merkt sich die Ticketwahl für einen Eintrag. Der Schlüssel enthält das
+  /// ursprünglich berechnete Ticket, auch wenn mehrfach gewechselt wird.
+  void _setIssueOverride(DraftLog d, String newKey) {
+    final currentId = _draftKey(d);
+    final timePrefix = currentId.substring(0, currentId.length - d.issueKey.length);
+    final originId = _issueOverrides.entries
+        .firstWhere(
+          (e) => e.key.startsWith(timePrefix) && e.value == d.issueKey,
+          orElse: () => MapEntry(currentId, d.issueKey),
+        )
+        .key;
+
+    if (originId == '$timePrefix$newKey') {
+      _issueOverrides.remove(originId); // zurück zum ursprünglichen Ticket
+    } else {
+      _issueOverrides[originId] = newKey;
+    }
+    d.issueKey = newKey;
+    d.isManuallyModified = true;
+    d.question = null;
+  }
+
+  DateTime? _dayFilter; // nur diesen Tag zeigen
+  bool _onlyToCheck = false;
+
+  /// Bestätigte Meeting-Titel (Original → Auswahl), gelten auch beim nächsten Berechnen
+  final Map<String, String> _titleChoices = {};
+
+  // Update Service
+  final UpdateService _updateService = UpdateService();
+
+  @override
+  void initState() {
+    super.initState();
+    // Check for updates on app start
+    _updateService.checkForUpdates().then((info) {
+      if (mounted) {
+        setState(() {});
+        if (info != null && info.updateAvailable) {
+          showUpdateDialog(context, _updateService);
+        }
+      }
+    });
+    _updateService.addListener(() {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _updateService.dispose();
+    super.dispose();
+  }
+
+  String _firstLine(String s) => s.split('\n').first.trim();
+
+  Set<String> _emailsFromSettings(SettingsModel s) {
+    final raw = (s.gitlabAuthorEmail.trim().isEmpty ? s.jiraEmail : s.gitlabAuthorEmail).trim();
+    final parts = raw.split(RegExp(r'[,\s]+')).map((e) => e.trim().toLowerCase()).where((e) => e.contains('@')).toSet();
+    return parts;
+  }
+
+  List<GitlabCommit> _filterCommitsByEmails(List<GitlabCommit> commits, Set<String> emails) {
+    if (emails.isEmpty) return commits;
+    return commits.where((c) {
+      final a = c.authorEmail?.toLowerCase();
+      final ce = c.committerEmail?.toLowerCase();
+      return (a != null && emails.contains(a)) || (ce != null && emails.contains(ce));
+    }).toList();
+  }
+
+  List<TicketCommit> _sortedCommitsWithTickets(List<GitlabCommit> commits) {
+    final out = <TicketCommit>[];
+    for (final c in commits) {
+      final t = ticketFromCommit(c.message, projectKeys: context.read<AppState>().jiraProjectKeys);
+      if (t == null) continue;
+      out.add(TicketCommit(at: c.createdAt, ticket: t, projectId: c.projectId, title: _firstLine(c.message)));
+    }
+    out.sort((a, b) => a.at.compareTo(b.at));
+    return out;
+  }
+
+  /// Übernimmt einen Titel für alle Einträge desselben Meetings.
+  void _chooseTitle(DraftLog draft, String title) {
+    final original = draft.originalNote;
+    final before = draft.note;
+    if (original == null) return;
+    setState(() {
+      _titleChoices[original] = title;
+      for (final d in {..._drafts, ..._originalDrafts}) {
+        if (d.originalNote != original) continue;
+        if (d != draft && d.titleDecided && d.note != before) continue; // eigener Text bleibt
+        d.note = title;
+        d.titleDecided = true;
+      }
+    });
+  }
+
+  // ---------- UI ----------
+
+  Widget _switchedSection(BuildContext context) {
+    final state = context.watch<AppState>();
+
+    // Index 0 is Tools, so shift others by 1
+    if (_tabIndex == 1) {
+      // Preview
+      if (state.totals.isEmpty) {
+        return const Padding(
+          padding: EdgeInsets.all(12.0),
+          child: Text('Keine Daten für die Vorschau.'),
+        );
+      }
+      return PreviewTable(days: state.totals);
+    }
+
+    if (_tabIndex == 2) {
+      // Geplante Worklogs
+      if (_drafts.isEmpty) {
+        return const Padding(
+          padding: EdgeInsets.all(12.0),
+          child: Text('Noch keine geplanten Worklogs.'),
+        );
+      }
+      return _plannedList(context, _drafts);
+    }
+
+    // Logs (_tabIndex == 3)
+    if (_log.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.all(12.0),
+        child: Text('Noch keine Logs.'),
+      );
+    }
+    return _buildLogBox();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = context.watch<AppState>();
+    final locked = !state.isAllConfigured;
+
+    if (state.settings.noGitlabAccount && !_shownGitlabWarning) {
+      // Post-Frame callback to show dialog
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        setState(() => _shownGitlabWarning = true);
+        showDialog(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Row(children: [
+              Icon(Icons.warning_amber_rounded, color: Colors.orange),
+              SizedBox(width: 8),
+              Text('Kein GitLab Account'),
+            ]),
+            content: const Text(
+              'Du hast angegeben, keinen GitLab Account zu haben.\n\n'
+              'Die automatische Zuordnung von Jira-Tickets basierend auf deinen Commits '
+              'ist daher deaktiviert. Du musst die Tickets manuell zuordnen.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Verstanden'),
+              ),
+            ],
+          ),
+        );
+      });
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('Chronos'),
+            const SizedBox(width: 12),
+            Text(
+              'v${_updateService.currentVersion}',
+              style: TextStyle(
+                fontSize: 12,
+                color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6),
+              ),
+            ),
+            const SizedBox(width: 12),
+            _buildUpdateWidget(),
+          ],
+        ),
+        actionsPadding: const EdgeInsets.only(right: 12.0),
+        actions: [
+          _statusPill(state.isJiraConfigured, 'Jira'),
+          _statusPill(state.isTimetacConfigured, 'Timetac'),
+          _statusPill(state.isGitlabConfigured, 'GitLab',
+              warn: state.settings.noGitlabAccount),
+          const SizedBox(width: 24),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8.0),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  icon: Icon(state.isDark ? Icons.light_mode : Icons.dark_mode),
+                  onPressed: () => context.read<AppState>().toggleTheme(),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  state.isDark ? 'Dunkles Theme aktiv' : 'Helles Theme aktiv',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 24),
+          IconButton(icon: const Icon(Icons.settings), onPressed: () => showSettingsDialog(context)),
+        ],
+      ),
+      bottomNavigationBar: BottomNavigationBar(
+        type: BottomNavigationBarType.fixed,
+        currentIndex: _tabIndex,
+        onTap: (i) => setState(() => _tabIndex = i),
+        items: const [
+          BottomNavigationBarItem(
+            icon: Icon(Icons.delete_sweep),
+            label: 'Löschen',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.table_chart),
+            label: 'Vorschau',
+          ),
+          BottomNavigationBarItem(icon: Icon(Icons.view_list), label: 'Geplant'),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.receipt_long),
+            label: 'Logs',
+          ),
+        ],
+      ),
+      body: Stack(
+        children: [
+          AbsorbPointer(
+            absorbing: locked || _busy,
+            child: _tabIndex == 0
+                ? const DeleteModeScreen()
+                : SingleChildScrollView(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 12,
+                      children: [
+                        _buildImportButtons(context),
+                        _buildRangePicker(context),
+                        _buildCalculateButtons(context),
+                        _switchedSection(context),
+                      ],
+                    ),
+                  ),
+          ),
+          if (locked) _lockOverlay(context, state),
+          if (_busy) _busyOverlay(context),
+        ],
+      ),
+    );
+  }
+
+  // Update-Widget für die AppBar
+  Widget _buildUpdateWidget() {
+    if (_updateService.isChecking) {
+      return const SizedBox(
+        width: 16,
+        height: 16,
+        child: CircularProgressIndicator(strokeWidth: 2),
+      );
+    }
+
+    final info = _updateService.updateInfo;
+    if (info == null) {
+      return const SizedBox.shrink();
+    }
+
+    if (!info.updateAvailable) {
+      return Tooltip(
+        message: 'Aktuelle Version',
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.check_circle,
+              size: 16,
+              color: Colors.green.shade400,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              'Aktuell',
+              style: TextStyle(
+                fontSize: 11,
+                color: Colors.green.shade400,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // Update available
+    return FilledButton.tonal(
+      onPressed: () => showUpdateDialog(context, _updateService),
+      style: FilledButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        minimumSize: Size.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.download, size: 14),
+          const SizedBox(width: 4),
+          Text(
+            'Update auf v${info.latestVersion}',
+            style: const TextStyle(fontSize: 11),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _statusPill(bool ok, String label, {bool warn = false}) {
+    final color = warn ? Colors.orange : (ok ? Colors.green : Colors.red);
+    final icon = warn ? Icons.warning_amber_rounded : (ok ? Icons.check_circle : Icons.cancel);
+
+    return Semantics(
+      label: '$label ${ok ? "konfiguriert" : "fehlt"}',
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6.0),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: color, size: 20),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              style: const TextStyle(fontSize: 10),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _deltaLegend() {
+    return const Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 4,
+      children: [
+        Wrap(
+          spacing: 16,
+          runSpacing: 4,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.fiber_new, size: 16, color: Colors.green),
+                SizedBox(width: 4),
+                Text('Neu', style: TextStyle(fontSize: 12)),
+              ],
+            ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.check_circle, size: 16, color: Colors.grey),
+                SizedBox(width: 4),
+                Text('Duplikat', style: TextStyle(fontSize: 12)),
+              ],
+            ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.warning_amber_rounded, size: 16, color: Colors.orange),
+                SizedBox(width: 4),
+                Text('Überlappend', style: TextStyle(fontSize: 12)),
+              ],
+            ),
+          ],
+        ),
+        Text(
+          '(Überlappende/Duplizierte Buchungen werden beim Buchen übersprungen)',
+          style: TextStyle(
+            fontStyle: FontStyle.italic,
+            fontSize: 12,
+          ),
+        ),
+      ],
+    );
+  }
+
+  // Overlay wenn gesperrt
+  Widget _lockOverlay(BuildContext context, AppState state) {
+    final missing = <String>[];
+    if (!state.isJiraConfigured) missing.add('Jira');
+    if (!state.isTimetacConfigured) missing.add('Timetac (CSV-Felder)');
+    if (!state.isGitlabConfigured) missing.add('GitLab');
+
+    return Container(
+      color: Colors.black54,
+      alignment: Alignment.center,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 520),
+        child: Card(
+          elevation: 8,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Text('🔒', style: TextStyle(fontSize: 48)),
+              const SizedBox(height: 8),
+              Text('App gesperrt – fehlende Einstellungen', style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(height: 8),
+              Text(
+                'Bitte vervollständige die folgenden Bereiche in den Einstellungen:\n• ${missing.join('\n• ')}',
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: () => showSettingsDialog(context),
+                icon: const Icon(Icons.settings),
+                label: const Text('Einstellungen öffnen'),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Overlay beim Berechnen/Senden
+  Widget _busyOverlay(BuildContext context) {
+    return Container(
+      color: Colors.black38,
+      alignment: Alignment.center,
+      child: Card(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: const Padding(
+          padding: EdgeInsets.all(20),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            SizedBox(width: 8),
+            CircularProgressIndicator(),
+            SizedBox(width: 16),
+            Text('Bitte warten…'),
+            SizedBox(width: 8),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  void _insertLog(int index, DateTime start, {bool isPause = false, bool isDoctorAppointment = false}) {
+    final minutes = isPause ? 15 : (isDoctorAppointment ? 60 : 5);
+    setState(() => _drafts.insertAndShift(
+          index,
+          DraftLog(
+            start: start,
+            end: start.add(Duration(minutes: minutes)),
+            issueKey: (isPause || isDoctorAppointment) ? '' : context.read<AppState>().settings.fallbackIssueKey,
+            note: isPause ? 'Pause' : (isDoctorAppointment ? 'Bezahlte Nichtarbeitszeit' : ''),
+            isManuallyModified: true,
+            isPause: isPause,
+            isDoctorAppointment: isDoctorAppointment,
+          ),
+        ));
+  }
+
+  void _resetDay(String dayKey) {
+    // dayKey format: dd.MM.yyyy
+    setState(() {
+      // 1. Remove current drafts for this day
+      _drafts.removeWhere((d) => DateFormat('dd.MM.yyyy').format(d.start) == dayKey);
+      
+      // 2. Find original drafts for this day
+      final originalForDay = _originalDrafts.where((d) => DateFormat('dd.MM.yyyy').format(d.start) == dayKey);
+      
+      // 3. Add copies of original drafts
+      _drafts.addAll(originalForDay.map((d) => d.copy()));
+      
+      // 4. Sort
+      _drafts.sort((a, b) => a.start.compareTo(b.start));
+    });
+  }
+
+  void _resetAll() {
+    setState(() {
+      _drafts = _originalDrafts.map((d) => d.copy()).toList();
+    });
+  }
+
+  Widget _plannedList(BuildContext context, List<DraftLog> drafts) {
+    // Zeiten und Tickets sind hier editierbar, die Markierung muss mitziehen
+    context.read<AppState>().updateDuplicateMarkers(drafts);
+
+    final settings = context.read<AppState>().settings;
+    final jira = JiraApi(baseUrl: settings.jiraBaseUrl, email: settings.jiraEmail, apiToken: settings.jiraApiToken);
+    var dayFilter = _dayFilter;
+    if (dayFilter != null && !drafts.any((d) => isSameDay(d.start, dayFilter!))) dayFilter = null;
+    final byDay = <String, List<DraftLog>>{};
+    for (final d in drafts) {
+      if (dayFilter != null && !isSameDay(d.start, dayFilter)) continue;
+      if (_onlyToCheck && !d.needsCheck) continue;
+      final key = DateFormat('dd.MM.yyyy').format(d.start);
+      (byDay[key] ??= []).add(d);
+    }
+    final dayKeys = byDay.keys.toList()
+      ..sort((a, b) {
+        final dateA = DateFormat('dd.MM.yyyy').parse(a);
+        final dateB = DateFormat('dd.MM.yyyy').parse(b);
+        return dateA.compareTo(dateB);
+      });
+
+    final openTitles = drafts.where((d) => d.hasOpenTitleSuggestion).length;
+    final toCheck = drafts.where((d) => d.needsCheck).length;
+
+    // Berechne maximale Ticket-Breite basierend auf der längsten Ticket-Nummer
+    final maxTicketLength = drafts.fold<int>(0, (max, d) => d.issueKey.length > max ? d.issueKey.length : max);
+    // Monospace-Schrift: ca. 8.5px pro Zeichen + etwas Puffer
+    final ticketWidth = (maxTicketLength * 8.5 + 12).clamp(80.0, 200.0);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12.0),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text('Geplante Worklogs', style: Theme.of(context).textTheme.titleMedium),
+              TextButton.icon(
+                onPressed: _resetAll,
+                icon: const Icon(Icons.restore, size: 16),
+                label: const Text('Alle Zeitänderungen zurücksetzen'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _deltaLegend(),
+          const SizedBox(height: 12),
+          WeekOverview(
+            drafts: drafts,
+            selectedDay: dayFilter,
+            onDaySelected: (day) => setState(() => _dayFilter = day),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 12,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilterChip(
+                label: Text('Nur zu prüfende ($toCheck)'),
+                selected: _onlyToCheck,
+                onSelected: toCheck == 0 && !_onlyToCheck ? null : (on) => setState(() => _onlyToCheck = on),
+              ),
+              if (openTitles > 0)
+                Text('$openTitles Meeting(s) mit Titelvorschlag. Ohne deine Auswahl wird der Originaltitel gebucht.'),
+            ],
+          ),
+          const SizedBox(height: 16),
+          if (dayKeys.isEmpty) const Text('Nichts mehr zu prüfen.'),
+          for (final day in dayKeys) ...[
+            Builder(builder: (context) {
+              final dayLogs = drafts.where((d) => isSameDay(d.start, byDay[day]!.first.start));
+              // Gesamtdauer: Pausen ausschließen, bezahlte Nichtarbeitszeit einschließen
+              final totalDuration = dayLogs
+                .where((log) => !log.isPause)  // Pausen nicht mitzählen
+                .fold<Duration>(
+                  Duration.zero,
+                  (sum, log) => sum + log.duration,
+                );
+              final hours = totalDuration.inHours;
+              final minutes = totalDuration.inMinutes.remainder(60);
+              final totalStr = '${hours}h ${minutes.toString().padLeft(2, '0')}m';
+              
+              return Row(
+                children: [
+                  Text(day, style: Theme.of(context).textTheme.titleSmall),
+                  const SizedBox(width: 8),
+                  Text(
+                    '($totalStr)',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.primary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton.icon(
+                    onPressed: () => _resetDay(day),
+                    icon: const Icon(Icons.restore, size: 16),
+                    label: const Text('Zeitänderungen zurücksetzen'),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                  ),
+                ],
+              );
+            }),
+            const SizedBox(height: 8),
+            for (final w in byDay[day]!)
+              Padding(
+                padding: const EdgeInsets.only(left: 8, bottom: 2),
+                child: Builder(builder: (_) {
+                  final draftId = _draftKey(w);
+                  final effectiveKey = _issueOverrides[draftId] ?? w.issueKey;
+                  
+                  // Override key in draft temporarily for display if needed, 
+                  // but DraftLogTile uses draft.issueKey. 
+                  // Actually we should sync them.
+                  if (effectiveKey != w.issueKey) {
+                     w.issueKey = effectiveKey;
+                  }
+
+                  final idx = _drafts.indexOf(w);
+                  final canUp = _drafts.canMerge(w, above: true);
+                  final canDown = _drafts.canMerge(w, above: false);
+
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      // Insert Divider BEFORE first log of day
+                      if (w == byDay[day]!.first)
+                        InsertDivider(
+                          onInsertWorklog: () {
+                             // Insert before this log
+                             // Start = w.start - 5min
+                             final start = w.start.subtract(const Duration(minutes: 5));
+                             _insertLog(idx, start);
+                          },
+                          onInsertPause: () {
+                             final start = w.start.subtract(const Duration(minutes: 15));
+                             _insertLog(idx, start, isPause: true);
+                          },
+                          onInsertDoctorAppointment: () {
+                             final start = w.start.subtract(const Duration(minutes: 60));
+                             _insertLog(idx, start, isDoctorAppointment: true);
+                          },
+                        ),
+
+                      DraftLogTile(
+                        key: ValueKey(w),
+                        draft: w,
+                        ticketWidth: ticketWidth,
+                        canMergeUp: canUp,
+                        canMergeDown: canDown,
+                        onChanged: () => setState(() {}),
+                        onSplit: () => setState(() => _drafts.split(w)),
+                        onMerge: (up) => setState(() => _drafts.merge(w, above: up)),
+                        onTimeChanged: (s, e) => setState(() => _drafts.changeTime(w, s, e)),
+                        onDelete: () => setState(() => _drafts.deleteAndClose(w)),
+                        onTitleChosen: (title) => _chooseTitle(w, title),
+                        onConfirmed: () => setState(() => w.question = null),
+                        onTicketChanged: (newKey) {
+                          setState(() {
+                            _setIssueOverride(w, newKey);
+                            if (!_jiraSummaryCache.containsKey(newKey)) {
+                              jira.fetchSummariesByKeys({newKey}).then((m) {
+                                if (m.isNotEmpty && mounted) {
+                                  setState(() => _jiraSummaryCache.addAll(m));
+                                }
+                              });
+                            }
+                          });
+                        },
+                        onPickTicket: () => showIssuePicker(
+                          context,
+                          originalKey: w.issueKey,
+                          currentKey: effectiveKey,
+                          title: 'Ticket für ${DateFormat('dd.MM.yyyy HH:mm').format(w.start)} ändern',
+                        ),
+                      ),
+                      // Insert Divider
+                      InsertDivider(
+                        onInsertWorklog: () {
+                           // Insert after this log
+                           // Default start is this log's end
+                           _insertLog(idx + 1, w.end);
+                        },
+                        onInsertPause: () {
+                           _insertLog(idx + 1, w.end, isPause: true);
+                        },
+                        onInsertDoctorAppointment: () {
+                           _insertLog(idx + 1, w.end, isDoctorAppointment: true);
+                        },
+                      ),
+                    ],
+                  );
+                }),
+              ),
+            const Divider(),
+          ],
+        ]),
+      ),
+    );
+  }
+
+  Future<void> _loadLatestTimetacCsv() async {
+    File? file;
+    try {
+      final downloads = downloadsDirectory();
+      if (downloads != null) file = await findLatestTimetacCsv(downloads, context.read<AppState>().settings);
+    } on FileSystemException catch (e) {
+      _log += 'FEHLER Download-Ordner: $e\n';
+    }
+    if (!mounted) return;
+    if (file == null) {
+      await showMessageDialog(context, 
+        'Kein Timetac-Export gefunden',
+        'Im Download-Ordner liegt keine CSV-Datei mit den eingestellten Timetac-Spalten.\n\n'
+            'Exportiere sie zuerst in Timetac oder wähle die Datei über „Timetac CSV laden" aus.',
+      );
+      return;
+    }
+    await _loadTimetacCsv(file);
+  }
+
+  Future<void> _loadTimetacCsv(File file) async {
+    final state = context.read<AppState>();
+    final messenger = ScaffoldMessenger.of(context);
+    final List<String> missing;
+    try {
+      final bytes = await file.readAsBytes();
+      final modified = await file.lastModified();
+      final parsed = TimetacCsvParser.parseWithConfig(bytes, state.settings);
+      missing = TimetacCsvParser.missingColumns(bytes, state.settings);
+      if (!mounted) return;
+
+      final name = file.uri.pathSegments.last;
+      final days = parsed.map((r) => r.date).toSet().toList()..sort();
+      final fmt = DateFormat('dd.MM.yyyy');
+      final period = days.isEmpty ? 'keine Tage' : '${fmt.format(days.first)} – ${fmt.format(days.last)}';
+      setState(() {
+        state.timetac = parsed;
+        _drafts = [];
+        _log = 'CSV geladen: $name vom ${DateFormat('dd.MM.yyyy HH:mm').format(modified)}, '
+            '${parsed.length} Zeilen, $period (${days.length} Tage)\n';
+      });
+      messenger.showSnackBar(SnackBar(content: Text('$name geladen: $period')));
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(const SnackBar(content: Text('CSV-Import fehlgeschlagen')));
+      setState(() => _log += 'FEHLER CSV-Import: $e\n');
+      return;
+    }
+
+    if (missing.isNotEmpty) {
+      setState(() => _log += 'WARNUNG: Spalten nicht gefunden: ${missing.join(', ')}\n');
+      await showMessageDialog(context, 
+        'Spalten nicht gefunden',
+        'Diese Spalten aus den Einstellungen fehlen in der CSV-Datei: ${missing.join(', ')}\n\n'
+            'Chronos nimmt dafür eine feste Position, die falsch sein kann. '
+            'Bitte prüfe die Vorschau und die Spaltennamen unter Einstellungen → Timetac.',
+      );
+    }
+  }
+
+  /// Lädt Termine über [read] und übernimmt sie. `null` = vom Benutzer abgebrochen.
+  Future<void> _loadCalendar(Future<List<IcsEvent>?> Function() read) async {
+    final state = context.read<AppState>();
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _busy = true);
+    try {
+      final events = await read();
+      if (events == null || !mounted) return;
+      clearIcsDayCache();
+      clearIcsRangeCache();
+      setState(() {
+        state.icsEvents = events;
+        _drafts = [];
+        _log += 'Kalender geladen: ${events.length} Termine\n';
+      });
+      messenger.showSnackBar(SnackBar(content: Text('Kalender geladen: ${events.length} Termine')));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _log += 'FEHLER Kalender: $e\n');
+      await showMessageDialog(context, 'Kalender konnte nicht geladen werden', '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// Zeitraum der geladenen CSV, sonst Anfang des Vormonats bis heute.
+  Future<List<IcsEvent>> _readFromOutlook() {
+    final days = context.read<AppState>().timetac.map((r) => r.date).toList()..sort();
+    final now = DateTime.now();
+    final from = days.isEmpty ? DateTime(now.year, now.month - 1) : days.first;
+    final to = days.isEmpty ? now : days.last;
+    final fmt = DateFormat('dd.MM.yyyy');
+    _log += 'Lese Outlook-Kalender ${fmt.format(from)} – ${fmt.format(to)}…\n';
+    return readOutlookCalendar(from, to);
+  }
+
+  Future<List<IcsEvent>?> _readFromIcsFile() async {
+    final selfEmail = context.read<AppState>().settings.jiraEmail;
+    final picked = await FilePicker.pickFile(type: FileType.custom, allowedExtensions: ['ics']);
+    final path = picked?.path;
+    if (path == null) return null;
+    return parseIcs(await File(path).readAsString(), selfEmail: selfEmail).events;
+  }
+
+  Widget _buildImportButtons(BuildContext context) {
+    final state = context.watch<AppState>();
+    String fmt(Duration d) => formatDuration(d);
+    final ttSum = state.timetac.fold<Duration>(Duration.zero, (p, e) => p + e.duration);
+    final evSum = state.totals.fold<Duration>(Duration.zero, (sum, day) => sum + day.meetingsTotal);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12.0),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Datenquellen', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Row(children: [
+            FilledButton.icon(
+              onPressed: () async {
+                setState(() => _busy = true);
+                try {
+                  final picked = await FilePicker.pickFile(type: FileType.custom, allowedExtensions: ['csv']);
+                  final path = picked?.path;
+                  if (path != null) await _loadTimetacCsv(File(path));
+                } finally {
+                  if (mounted) setState(() => _busy = false);
+                }
+              },
+              icon: const Icon(Icons.table_chart),
+              label: const Text('Timetac CSV laden'),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: () async {
+                setState(() => _busy = true);
+                try {
+                  await _loadLatestTimetacCsv();
+                } finally {
+                  if (mounted) setState(() => _busy = false);
+                }
+              },
+              icon: const Icon(Icons.download_done),
+              label: const Text('Neueste aus Downloads'),
+            ),
+            const SizedBox(width: 8),
+            IconButton(
+              tooltip: 'Info zu CSV-Import',
+              icon: const Icon(Icons.info_outline),
+              onPressed: () {
+                showMessageDialog(context, 
+                  'Timetac CSV-Datei bekommen - Anleitung',
+                  'Schritt 1: Öffne Timetac.\n'
+                      'Schritt 2: Wechsle zum Tab "Stundenabrechnung".\n'
+                      'Schritt 3: Gebe in die Datumsfelder jeweils das Start- und Enddatum ein für den Zeitraum den du buchen willst (Am Besten gleich wie bei Outlook)\n'
+                      'Schritt 4: Drücke auf den Aktualisieren-Button.\n'
+                      'Schritt 5: Klicke rechts auf den Button "Exportieren als CSV-Datei".\n'
+                      'Schritt 6: Klicke im geöffneten Dialog auf "Herunterladen".\n'
+                      'Schritt 7: In dieser Anwendung die CSV-Datei importieren und kurz warten.\n',
+                );
+              },
+            ),
+            const SizedBox(width: 12),
+            Text(ttSum == Duration.zero ? '—' : 'Summe Timetac: ${fmt(ttSum)}'),
+          ]),
+          const SizedBox(height: 8),
+          Row(children: [
+            if (Platform.isWindows) ...[
+              FilledButton.icon(
+                onPressed: () => _loadCalendar(_readFromOutlook),
+                icon: const Icon(Icons.event),
+                label: const Text('Aus Outlook laden'),
+              ),
+              const SizedBox(width: 8),
+            ],
+            OutlinedButton.icon(
+              onPressed: () => _loadCalendar(_readFromIcsFile),
+              icon: const Icon(Icons.upload_file),
+              label: const Text('Outlook .ics laden'),
+            ),
+            const SizedBox(width: 8),
+            IconButton(
+              tooltip: 'Info zu ICS-Import',
+              icon: const Icon(Icons.info_outline),
+              onPressed: () {
+                showMessageDialog(context, 
+                  'Kalender laden',
+                  '„Aus Outlook laden" liest den Kalender direkt aus dem klassischen Outlook. Es muss installiert sein, '
+                      'aber nicht geöffnet. Lade zuerst die Timetac-CSV, dann passt der Zeitraum.\n\n'
+                      'Alternativ über eine ICS-Datei:\n'
+                  'Schritt 1: Outlook (Classic) öffnen (WICHTIG! Es muss wirklich Outlook Classic sein.)\n'
+                      'Schritt 2: Links auf den Kalendar-Tab wechseln.\n'
+                      'Schritt 3: Oben auf den Reiter "Datei" klicken.\n'
+                      'Schritt 4: Links im Menü "Kalendar speichern" klicken.\n'
+                      'Schritt 5: Im Explorer-Fenster unten auf "Weitere Optionen" klicken\n'
+                      'Schritt 6: Bei Datumsbereich "Datum angeben..." auswählen und gewünschtes Beginn- und Enddatum für die Zeitbuchung wählen (Am Besten gleich wie bei Timetac).\n'
+                      'Schritt 7: Bei Detail "Alle Details" auswählen.\n'
+                      'Schritt 8: Bei Erweitert auf ">> Einblenden" klicken.\n'
+                      'Schritt 9: "Details von als privat markierten Elementen einschließen" aktivieren.\n'
+                      'Schritt 10: Auf "OK" klicken und die Datei irgendwo speichern, warten bis Outlook alles exportiert hat.\n'
+                      'Schritt 11: In dieser Anwendung die ICS-Datei importieren und etwas länger warten (Keine Sorge, das ist normal, dass sich das Programm kurz aufhängt).\n',
+                );
+              },
+            ),
+            const SizedBox(width: 12),
+            Text(evSum == Duration.zero ? '—' : 'Meetings (gemergt) gesamt: ${fmt(evSum)}'),
+          ]),
+        ]),
+      ),
+    );
+  }
+
+  Widget _buildRangePicker(BuildContext context) {
+    final state = context.watch<AppState>();
+    final activeRange = state.range;
+    final dates = {
+      ...state.timetac.map((e) => e.date),
+      ...state.icsEvents.map((e) => DateTime(e.start.year, e.start.month, e.start.day)),
+    }.toList()
+      ..sort();
+    final minDate = dates.isNotEmpty ? dates.first : DateTime.now();
+    final maxDate = dates.isNotEmpty ? dates.last : DateTime.now();
+    
+    final isRangeMode = state.dateSelectionRangeMode;
+    final selectedCount = state.selectedDates.length;
+    final weeks = _weeks(state);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12.0),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Datumsbereich', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          if (weeks.isNotEmpty) ...[
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final monday in weeks)
+                  ChoiceChip(
+                    label: Text('KW ${isoWeekNumber(monday)} (ab ${DateFormat('dd.MM.').format(monday)})'),
+                    selected: _isSelectedWeek(state, monday),
+                    onSelected: (_) => _openWeek(monday),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+          ],
+          Row(children: [
+            FilledButton.tonalIcon(
+              onPressed: dates.isEmpty
+                  ? null
+                  : () => _pickDays(minDate, maxDate),
+              icon: Icon(isRangeMode ? Icons.date_range : Icons.check_box_outlined),
+              label: Text(
+                isRangeMode
+                    ? (activeRange == null
+                        ? 'Zeitraum wählen'
+                        : '${DateFormat('dd.MM.yyyy').format(activeRange.start)} – '
+                            '${DateFormat('dd.MM.yyyy').format(activeRange.end)}')
+                    : (selectedCount == 0
+                        ? 'Tage auswählen'
+                        : '$selectedCount ${selectedCount == 1 ? 'Tag' : 'Tage'} ausgewählt'),
+              ),
+            ),
+          ]),
+        ]),
+      ),
+    );
+  }
+  
+  /// Montage der letzten Wochen mit Timetac-Daten, neueste zuerst.
+  List<DateTime> _weeks(AppState state) {
+    final weeks = {for (final row in state.timetac) mondayOf(row.date)}.toList()..sort((a, b) => b.compareTo(a));
+    return weeks.take(8).toList();
+  }
+
+  bool _isSelectedWeek(AppState state, DateTime monday) {
+    final range = state.range;
+    return state.dateSelectionRangeMode &&
+        range != null &&
+        range.start == monday &&
+        range.end == DateTime(monday.year, monday.month, monday.day + 6);
+  }
+
+  /// Öffnet eine Woche und berechnet sie, sofern alle Daten geladen sind.
+  Future<void> _openWeek(DateTime monday) async {
+    final state = context.read<AppState>();
+    if (_drafts.any((d) => d.isManuallyModified && d.isNew)) {
+      final discard = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Woche wechseln?'),
+          content: const Text('Deine Änderungen an den geplanten Worklogs sind noch nicht gebucht und gehen verloren.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Abbrechen')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Verwerfen und wechseln')),
+          ],
+        ),
+      );
+      if (discard != true || !mounted) return;
+    }
+
+    final sunday = DateTime(monday.year, monday.month, monday.day + 6);
+    setState(() {
+      _drafts = [];
+      _log += 'Woche: KW ${isoWeekNumber(monday)}\n';
+      state.selectRange(DateTimeRange(start: monday, end: sunday));
+    });
+    if (state.isAllConfigured && state.hasCsv && state.hasIcs) await _calculate(context);
+  }
+
+  Future<void> _pickDays(DateTime minDate, DateTime maxDate) async {
+    final picked = await showDayPicker(context, minDate, maxDate);
+    if (picked == null || !mounted) return;
+    final state = context.read<AppState>();
+    final fmt = DateFormat('dd.MM.yyyy');
+    final range = picked.range;
+    setState(() {
+      _drafts = [];
+      if (range != null) {
+        state.selectRange(range);
+        _log += 'Zeitraum: ${fmt.format(range.start)} – ${fmt.format(range.end)}\n';
+      } else {
+        state.selectDays(picked.days);
+        _log += 'Einzeltage: ${picked.days.length} Tage ausgewählt\n';
+      }
+    });
+  }
+
+  Widget _buildCalculateButtons(BuildContext context) {
+    final state = context.watch<AppState>();
+    final locked = !state.isAllConfigured;
+    final canCalculate = !locked && state.hasCsv && state.hasIcs;
+    final hasDatesSelected = (state.dateSelectionRangeMode && state.range != null) || 
+                              (!state.dateSelectionRangeMode && state.selectedDates.isNotEmpty);
+    final canCompare = state.hasCsv && hasDatesSelected && !_busy;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: 12,
+          children: [
+            Row(children: [
+              FilledButton.icon(
+                onPressed: canCalculate ? () => _calculate(context) : null,
+                icon: const Icon(Icons.calculate),
+                label: const Text('Berechnen'),
+              ),
+              const SizedBox(width: 12),
+              FilledButton.icon(
+                onPressed: locked || _drafts.isEmpty ? null : () => _bookToJira(context),
+                icon: const Icon(Icons.send),
+                label: const Text('Buchen (Jira)'),
+              ),
+              const SizedBox(width: 64), // Mehr Abstand
+              FilledButton.icon(
+                onPressed: canCompare ? () => _compareWithTimetac(context) : null,
+                icon: const Icon(Icons.compare_arrows),
+                label: const Text('Zeiten vergleichen'),
+              ),
+              const SizedBox(width: 16),
+              SegmentedButton<bool>(
+                segments: const [
+                  ButtonSegment(value: false, label: Text('Vollständig'), icon: Icon(Icons.checklist, size: 16)),
+                  ButtonSegment(value: true, label: Text('Nur Ausreißer'), icon: Icon(Icons.warning_amber, size: 16)),
+                ],
+                selected: {state.settings.timeCheckOutlierModeOnly},
+                onSelectionChanged: canCompare ? (selected) {
+                  setState(() {
+                    state.settings.timeCheckOutlierModeOnly = selected.first;
+                  });
+                  state.savePrefs();
+                } : null,
+                style: ButtonStyle(
+                  visualDensity: VisualDensity.compact,
+                  textStyle: WidgetStateProperty.all(const TextStyle(fontSize: 12)),
+                ),
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                tooltip: 'Info zu Vergleichsmodi',
+                icon: Icon(
+                  Icons.info_outline,
+                  size: 18,
+                  color: canCompare ? null : Colors.grey,
+                ),
+                onPressed: () {
+                  showMessageDialog(context, 
+                    'Vergleichsmodi',
+                    '🔍 Vollständig:\n'
+                    'Vergleicht alle Aspekte zwischen Timetac und Jira:\n'
+                    '• Arbeitsbeginn\n'
+                    '• Arbeitsende\n'
+                    '• Pausenzeiten\n'
+                    '• Netto-Arbeitszeit\n\n'
+                    '⚠️ Nur Ausreißer:\n'
+                    'Meldet nur Jira-Buchungen die problematisch sind:\n'
+                    '• Jira startet VOR dem Timetac-Arbeitsbeginn\n'
+                    '• Jira endet NACH dem Timetac-Arbeitsende\n'
+                    '• Jira während einer Pause gebucht\n'
+                    '• Jira an Abwesenheitstagen (Krank, Urlaub, etc.)\n\n'
+                    'Tipp: "Nur Ausreißer" ignoriert, wenn Jira später startet oder früher endet als Timetac.',
+                  );
+                },
+              ),
+            ]),
+            if (!state.hasCsv || !state.hasIcs)
+              const Text(
+                'CSV und Kalender laden, um „Berechnen" zu aktivieren.',
+                style: TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+            if (!canCompare && state.hasCsv)
+              const Text(
+                'Zeitraum wählen, um „Zeiten vergleichen" zu aktivieren.',
+                style: TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+            if (!canCompare && !state.hasCsv)
+              const Text(
+                'CSV laden und Zeitraum wählen, um „Zeiten vergleichen" zu aktivieren.',
+                style: TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLogBox() => Card(
+        child: Padding(
+          padding: const EdgeInsets.all(12.0),
+          child: SelectableText(_log, style: const TextStyle(fontFamily: 'monospace')),
+        ),
+      );
+
+  Future<void> _calculate(BuildContext context) async {
+    final state = context.read<AppState>();
+    final jira = JiraApi(
+      baseUrl: state.settings.jiraBaseUrl,
+      email: state.settings.jiraEmail,
+      apiToken: state.settings.jiraApiToken,
+    );
+
+    final warnings = <String>[];
+
+    setState(() {
+      _busy = true;
+      _log += 'Berechne…\n';
+      _drafts = [];
+    });
+
+    try {
+      clearIcsDayCache(); // defensiv
+      await state.loadJiraProjectKeys();
+
+      // CSV-Tage ermitteln
+      final csvDaysSet = state.timetac.map((t) => DateTime(t.date.year, t.date.month, t.date.day)).toSet();
+      if (csvDaysSet.isEmpty) {
+        _log += 'Hinweis: Keine CSV-Daten geladen.\n';
+        setState(() => _busy = false);
+        return;
+      }
+
+      var csvDays = csvDaysSet.toList()..sort();
+      late DateTime rangeStart, rangeEnd;
+      
+      final effectiveDates = state.effectiveSelectedDates;
+
+      if (effectiveDates.isNotEmpty) {
+        final sortedDates = effectiveDates.toList()..sort();
+        rangeStart = sortedDates.first;
+        rangeEnd = sortedDates.last;
+        
+        // In individual days mode, filter CSV days to only selected dates
+        if (!state.dateSelectionRangeMode) {
+          csvDays = csvDays.where((d) => effectiveDates.contains(d)).toList();
+        } else {
+          csvDays = csvDays.where((d) => !d.isBefore(rangeStart) && !d.isAfter(rangeEnd)).toList();
+        }
+        
+        _log += state.dateSelectionRangeMode
+            ? 'Zeitraum aktiv: ${DateFormat('dd.MM.yyyy').format(rangeStart)} – ${DateFormat('dd.MM.yyyy').format(rangeEnd)}\n'
+            : 'Einzeltage: ${effectiveDates.length} Tage ausgewählt\n';
+      } else {
+        rangeStart = csvDays.first;
+        rangeEnd = csvDays.last;
+      }
+
+      _log += 'CSV-Tage erkannt: ${csvDaysSet.length} (im Zeitraum: ${csvDays.length})\n';
+      if (csvDays.isEmpty) {
+        _log += 'Hinweis: Im gewählten Zeitraum wurden keine CSV-Tage gefunden.\n';
+        setState(() => _busy = false);
+        return;
+      }
+
+      // Meetings für Zeitraum vorbereiten (Fast-Cache)
+      prepareUserMeetingsRange(
+        allEvents: state.icsEvents,
+        userEmail: state.settings.jiraEmail,
+        from: rangeStart,
+        to: rangeEnd,
+      );
+
+      // GitLab vorbereiten
+      final s = state.settings;
+      final lookbackStart = rangeStart.subtract(Duration(days: s.gitlabLookbackDays));
+      final until = rangeEnd.add(const Duration(days: 1));
+      final authorEmails = _emailsFromSettings(s);
+
+      List<TicketCommit> ordered = [];
+      state.gitlabCommits = [];
+
+      if (!s.noGitlabAccount && s.gitlabBaseUrl.isNotEmpty && s.gitlabToken.isNotEmpty && s.gitlabProjectIds.isNotEmpty) {
+        final api = GitlabApi(baseUrl: s.gitlabBaseUrl, token: s.gitlabToken);
+        final ids =
+            s.gitlabProjectIds.split(RegExp(r'[,\s]+')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+
+        final allFetched = <GitlabCommit>[];
+        final perProject = <String, int>{};
+        int totalFetched = 0;
+
+        for (final id in ids) {
+          final List<GitlabCommit> commits;
+          try {
+            commits = await api.fetchCommits(
+              projectId: id,
+              since: lookbackStart,
+              until: until,
+              authorEmail: null, // clientseitig filtern
+            );
+          } catch (e) {
+            warnings.add('GitLab-Projekt $id konnte nicht geladen werden ($e). '
+                'Arbeitszeit kann dadurch auf dem falschen Ticket landen.');
+            continue;
+          }
+          allFetched.addAll(commits);
+          totalFetched += commits.length;
+          perProject[id] = (perProject[id] ?? 0) + commits.length;
+        }
+
+        state.gitlabCommits = allFetched;
+
+        _log += 'GitLab-Commits geladen: $totalFetched\n';
+        for (final id in ids) {
+          _log += '  • Projekt $id: ${perProject[id] ?? 0}\n';
+        }
+
+        final before = state.gitlabCommits.length;
+        final filtered = _filterCommitsByEmails(state.gitlabCommits, authorEmails);
+        final after = filtered.length;
+        _log += 'Commits nach Autor-Filter: $after (von $before) — Filter: '
+            '${authorEmails.isEmpty ? '(leer → Jira-Mail verwendet)' : authorEmails.join(', ')}\n';
+
+        ordered = _sortedCommitsWithTickets(filtered);
+        _log += 'Commits mit Ticket-Präfix (nach Filter): ${ordered.length}\n';
+      } else {
+        _log += 'GitLab deaktiviert – kein Commit-basiertes Routing.\n';
+      }
+
+      final allDrafts = <DraftLog>[];
+      final builder = DraftBuilder(
+        state: state,
+        commits: ordered,
+        titleChoices: _titleChoices,
+        log: (line) => _log += line,
+      );
+
+      for (final day in csvDays) {
+        // Ticket-Overrides anwenden, falls gesetzt
+        final withOverrides = builder.buildDay(day).map((d) {
+          final id = _draftKey(d);
+          final overridden = _issueOverrides[id];
+          if (overridden != null && overridden.trim().isNotEmpty && overridden != d.issueKey) {
+            return d.copy()
+              ..issueKey = overridden
+              ..question = null;
+          }
+          return d;
+        }).toList();
+
+        allDrafts.addAll(withOverrides.where((d) => d.duration.inMinutes >= 1));
+
+      }
+
+      // -------- Summaries laden (nur für Anzeige) --------
+      final overrideKeys = _issueOverrides.values.where((e) => e.trim().isNotEmpty).toSet();
+      final nonMeetingKeys = allDrafts
+          .where((d) => !d.isPause && d.issueKey.isNotEmpty && d.issueKey != state.settings.meetingIssueKey)
+          .map((d) => d.issueKey)
+          .toSet();
+
+      final needSummaries = {...nonMeetingKeys, ...overrideKeys};
+      Map<String, String> summaries = {};
+      if (needSummaries.isNotEmpty) {
+        summaries = await jira.fetchSummariesByKeys(needSummaries);
+        _log += 'Jira Summaries geholt: ${summaries.length}/${needSummaries.length}\n';
+      }
+      _jiraSummaryCache = summaries;
+
+      // Notes für Arbeits-Blöcke (GitLab-basiert) mit Ticket-Titel ersetzen
+    for (final d in allDrafts) {
+      if (d.note == 'Arbeit') {
+        final sum = summaries[d.issueKey];
+        if (sum != null && sum.isNotEmpty) {
+          d.note = 'Arbeit – $sum';
+        }
+      }
+    }
+
+      try {
+        await state.refreshDuplicateState(allDrafts);
+      } catch (e) {
+        warnings.add('Der Abgleich mit Jira ist fehlgeschlagen ($e). '
+            'Bereits gebuchte Einträge sind deshalb nicht markiert. '
+            'Vor dem Buchen wird der Abgleich wiederholt.');
+      }
+
+      // Drafts direkt übernehmen, note NICHT mit Titeln anreichern
+      setState(() {
+        _drafts = allDrafts;
+        _dayFilter = null;
+        _onlyToCheck = false;
+        _originalDrafts = allDrafts.map((d) => d.copy()).toList();
+      });
+
+      if (allDrafts.isEmpty) {
+        _log += 'Hinweis: Keine Worklogs erzeugt. Prüfe CSV/ICS, Zeitraum und Commit-Filter.\n';
+      }
+
+      _log += 'Drafts: ${allDrafts.length}\n';
+    } catch (e, st) {
+      _log += 'EXCEPTION in Berechnung: $e\n$st\n';
+    } finally {
+      setState(() {
+        _tabIndex = 2; // Wechsle zu "Geplante Worklogs" Tab
+        _busy = false;
+      });
+    }
+
+    if (warnings.isNotEmpty) {
+      setState(() => _log += warnings.map((w) => 'WARNUNG: $w\n').join());
+      if (mounted) await showMessageDialog(context, 'Bitte prüfen', warnings.join('\n\n'));
+    }
+  }
+
+  Future<void> _bookToJira(BuildContext context) async {
+    final state = context.read<AppState>();
+
+    if (_drafts.isEmpty) {
+      setState(() => _log += 'Keine Worklogs zu senden.\n');
+      await showMessageDialog(context, 'Buchen', 'Keine Worklogs zu senden.');
+      return;
+    }
+    if (!state.isJiraConfigured) {
+      setState(() => _log += 'FEHLER: Jira-Zugangsdaten fehlen.\n');
+      await showMessageDialog(context, 'Buchen fehlgeschlagen', 'Jira-Zugangsdaten fehlen.');
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _log += 'Prüfe vorhandene Buchungen in Jira…\n';
+    });
+
+    // Direkt vor dem Buchen neu abgleichen: Seit dem Berechnen können Tickets
+    // geändert oder Einträge gebucht worden sein.
+    try {
+      for (final d in _drafts) {
+        d.issueKey = _issueOverrides[_draftKey(d)] ?? d.issueKey;
+      }
+      await state.refreshDuplicateState(_drafts);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _log += 'FEHLER: Abgleich mit Jira fehlgeschlagen, nichts gebucht: $e\n';
+      });
+      await showMessageDialog(context, 
+        'Nichts gebucht',
+        'Die vorhandenen Buchungen konnten nicht aus Jira geladen werden. '
+            'Um Doppelbuchungen zu vermeiden, wurde nichts gesendet.\n\n$e',
+      );
+      return;
+    }
+    if (!mounted || !context.mounted) return;
+    setState(() => _log += 'Sende an Jira…\n');
+
+    // Progress-Dialog mit ValueNotifier für Live-Updates
+    final progressNotifier = ValueNotifier<(int, int, String)>((0, 1, 'Vorbereitung...'));
+    
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: const Text('Buche Worklogs...'),
+          content: ValueListenableBuilder<(int, int, String)>(
+            valueListenable: progressNotifier,
+            builder: (_, value, __) {
+              final (current, total, label) = value;
+              final progress = total > 0 ? current / total : 0.0;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  LinearProgressIndicator(value: progress),
+                  const SizedBox(height: 16),
+                  Text('Eintrag $current / $total'),
+                  const SizedBox(height: 8),
+                  Text(label, style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+
+    try {
+      final jira = JiraApi(
+        baseUrl: state.settings.jiraBaseUrl,
+        email: state.settings.jiraEmail,
+        apiToken: state.settings.jiraApiToken,
+      );
+      final worklogApi = JiraWorklogApi(
+        baseUrl: state.settings.jiraBaseUrl,
+        email: state.settings.jiraEmail,
+        apiToken: state.settings.jiraApiToken,
+      );
+
+      // ---------- Delta-Filter anwenden ----------
+      final skippedDrafts = <DraftLog>[];
+      final draftsToSend = <DraftLog>[];
+
+      for (final d in _drafts) {
+        // Pausen und Arzttermine niemals buchen
+        if (d.shouldSkipBooking) continue;
+        
+        final isDeltaProtected =
+            state.deltaModeEnabled && (d.deltaState == DeltaState.duplicate || d.deltaState == DeltaState.overlap);
+
+        if (isDeltaProtected) {
+          skippedDrafts.add(d);
+        } else {
+          draftsToSend.add(d);
+        }
+      }
+
+      // Wenn alles nur Duplikat/Overlap ist → nichts senden, Infos anzeigen
+      if (draftsToSend.isEmpty) {
+        final skippedCount = skippedDrafts.length;
+
+        _log += 'Delta-Modus: Keine Worklogs gesendet, '
+            '$skippedCount Eintrag(e) wegen Duplikat/Überlappung übersprungen.\n';
+
+        final skippedDetails = skippedDrafts.take(25).map((d) {
+          final reason = d.deltaState == DeltaState.duplicate ? 'Duplikat' : 'Überlappung';
+          return '$reason: ${d.issueKey} '
+              '${DateFormat('dd.MM.yyyy HH:mm').format(d.start)}–${DateFormat('HH:mm').format(d.end)} '
+              '(${formatDuration(d.duration)}) '
+              '${d.note}';
+        }).join('\n');
+
+        setState(() {});
+
+        await showMessageDialog(context, 
+          'Keine Buchungen vorgenommen',
+          'Es wurden keine Worklogs an Jira gesendet, weil alle '
+              'im gewählten Zeitraum bereits als Duplikat oder überlappend erkannt wurden.\n\n'
+              'Übersprungene Einträge: $skippedCount\n\n'
+              '${skippedDetails.isEmpty ? '' : skippedDetails}',
+        );
+        return;
+      }
+
+      _log += 'Delta-Modus: ${skippedDrafts.length} Eintrag(e) wegen Duplikat/Überlappung übersprungen, '
+          '${draftsToSend.length} werden gesendet.\n';
+
+      // ---------- Issues auflösen (nur für die, die wir WIRKLICH schicken) ----------
+      final keys = draftsToSend.map((d) => d.issueKey).toSet().toList();
+      final keyToId = <String, String>{};
+      for (final k in keys) {
+        final id = await jira.resolveIssueId(k);
+        if (id != null) {
+          _log += 'Resolved $k → $id\n';
+          keyToId[k] = id;
+        } else {
+          _log += 'WARN: Konnte IssueId für $k nicht auflösen – buche mit Key.\n';
+        }
+      }
+
+      int ok = 0, fail = 0;
+      var totalBookedDuration = Duration.zero;
+      final failures = <String>[];
+      final total = draftsToSend.length;
+
+      for (int i = 0; i < draftsToSend.length; i++) {
+        final d = draftsToSend[i];
+        final key = d.issueKey;
+        final keyOrId = keyToId[key] ?? key;
+        
+        // Update progress
+        progressNotifier.value = (i + 1, total, '$key – ${DateFormat('dd.MM.yyyy').format(d.start)}');
+        
+        // Entferne Präfix für Jira (z.B. "Meeting 09:00–10:00 – " oder "Arbeit")
+        String jiraComment = d.note;
+        // Pattern: "Meeting HH:mm–HH:mm – Titel" oder "Meeting HH:mm–HH:mm"
+        final meetingPrefixPattern = RegExp(r'^Meeting\s+\d{1,2}:\d{2}[–-]\d{1,2}:\d{2}\s*[–-]?\s*');
+        if (meetingPrefixPattern.hasMatch(jiraComment)) {
+          jiraComment = jiraComment.replaceFirst(meetingPrefixPattern, '').trim();
+        } else if (jiraComment == 'Arbeit' || jiraComment.startsWith('Arbeit ')) {
+          jiraComment = '';
+        }
+        
+        final res = await worklogApi.createWorklog(
+          issueKeyOrId: keyOrId,
+          started: d.start,
+          timeSpentSeconds: d.duration.inSeconds,
+          comment: jiraComment,
+        );
+        if (res.ok) {
+          ok++;
+          totalBookedDuration += d.duration;
+          state.registerBooked(d, key);
+          _log += 'OK (Jira) $key '
+              '${DateFormat('dd.MM.yyyy').format(d.start)} '
+              '${d.duration.inMinutes}m\n';
+        } else {
+          fail++;
+          final line = 'FEHLER $key ${DateFormat('dd.MM.yyyy HH:mm').format(d.start)}: ${res.body ?? ''}';
+          failures.add(line);
+          _log += '$line\n';
+        }
+      }
+
+      final skippedCount = skippedDrafts.length;
+      
+      // Gesamtzeit der erfolgreich gebuchten Worklogs
+      final totalHours = totalBookedDuration.inHours;
+      final totalMinutes = totalBookedDuration.inMinutes.remainder(60);
+      final totalTimeStr = '${totalHours}h ${totalMinutes.toString().padLeft(2, '0')}m';
+      
+      _log += '\nFertig. Erfolgreich: $ok, Fehler: $fail, '
+          'Übersprungen (Duplikat/Überlappung): $skippedCount\n'
+          'Gesamtzeit gebucht: $totalTimeStr\n';
+      setState(() {});
+
+      // Dialog-Text zusammensetzen
+      if (fail == 0) {
+        final skippedDetails = skippedDrafts.take(25).map((d) {
+          final reason = d.deltaState == DeltaState.duplicate ? 'Duplikat' : 'Überlappung';
+          return '$reason: ${d.issueKey} '
+              '${DateFormat('dd.MM.yyyy HH:mm').format(d.start)}–${DateFormat('HH:mm').format(d.end)} '
+              '(${formatDuration(d.duration)}) '
+              '${d.note}';
+        }).join('\n');
+
+        final msg = StringBuffer()
+          ..writeln('Erfolgreich gebuchte Worklogs: $ok')
+          ..writeln('Gesamtzeit gebucht: $totalTimeStr')
+          ..writeln('Fehler: $fail')
+          ..writeln('Übersprungen (Duplikat/Überlappung): $skippedCount');
+
+        if (skippedCount > 0 && skippedDetails.isNotEmpty) {
+          msg
+            ..writeln()
+            ..writeln('Übersprungene Einträge (Auszug):')
+            ..writeln(skippedDetails);
+        }
+
+        await showMessageDialog(context, 'Buchen erfolgreich', msg.toString());
+      } else {
+        final details = failures.take(25).join('\n');
+
+        final skippedDetails = skippedDrafts.take(25).map((d) {
+          final reason = d.deltaState == DeltaState.duplicate ? 'Duplikat' : 'Überlappung';
+          return '$reason: ${d.issueKey} '
+              '${DateFormat('dd.MM.yyyy HH:mm').format(d.start)}–${DateFormat('HH:mm').format(d.end)} '
+              '(${formatDuration(d.duration)}) '
+              '${d.note}';
+        }).join('\n');
+
+        final msg = StringBuffer()
+          ..writeln('Erfolgreich: $ok')
+          ..writeln('Gesamtzeit gebucht: $totalTimeStr')
+          ..writeln('Fehler: $fail')
+          ..writeln('Übersprungen (Duplikat/Überlappung): ${skippedDrafts.length}')
+          ..writeln()
+          ..writeln('Fehlschläge (Auszug):')
+          ..writeln(details);
+
+        if (skippedDrafts.isNotEmpty && skippedDetails.isNotEmpty) {
+          msg
+            ..writeln()
+            ..writeln('Übersprungene Einträge (Auszug):')
+            ..writeln(skippedDetails);
+        }
+
+        await showMessageDialog(context, 
+          'Buchen teilweise/fehlgeschlagen',
+          msg.toString(),
+        );
+      }
+    } catch (e, st) {
+      setState(() => _log += 'EXCEPTION beim Senden: $e\n$st\n');
+      await showMessageDialog(context, 'Buchen fehlgeschlagen', '$e');
+    } finally {
+      progressNotifier.dispose();
+      if (mounted) {
+        if (context.mounted) Navigator.of(context).pop(); // Progress-Dialog schließen
+        setState(() {
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _compareWithTimetac(BuildContext context) async {
+    final state = context.read<AppState>();
+    
+    // Check if dates are selected (works for both modes)
+    final selectedDates = state.effectiveSelectedDates;
+    if (selectedDates.isEmpty) {
+      await showMessageDialog(context, 'Keine Tage ausgewählt', 'Bitte wähle zuerst einen Zeitraum oder einzelne Tage aus.');
+      return;
+    }
+
+    if (state.jiraAccountId == null) {
+      await showMessageDialog(context, 'Jira nicht konfiguriert', 'Bitte stelle sicher, dass Jira korrekt konfiguriert ist.');
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _log += '\n=== Zeiten vergleichen ===\n';
+      _log += state.settings.timeCheckOutlierModeOnly 
+          ? 'Modus: Nur Ausreißer (Jira außerhalb Timetac-Zeiten)\n'
+          : 'Modus: Vollständiger Vergleich\n';
+    });
+
+    try {
+      // Logging für den ausgewählten Bereich
+      final sortedDates = selectedDates.toList()..sort();
+      final firstDate = sortedDates.first;
+      final lastDate = sortedDates.last;
+      
+      setState(() => _log += state.dateSelectionRangeMode
+          ? 'Zeitraum: ${DateFormat('dd.MM.yyyy').format(firstDate)} - ${DateFormat('dd.MM.yyyy').format(lastDate)}\n'
+          : 'Einzeltage: ${selectedDates.length} Tage ausgewählt\n');
+
+      setState(() => _log += 'Lade Jira Worklogs für ${selectedDates.length} Tage via JQL...\n');
+
+      // Nutze DeleteModeService für korrekte JQL-basierte Abfrage
+      final jiraApi = JiraApi(
+        baseUrl: state.settings.jiraBaseUrl,
+        email: state.settings.jiraEmail,
+        apiToken: state.settings.jiraApiToken,
+      );
+      final worklogApi = JiraWorklogApi(
+        baseUrl: state.settings.jiraBaseUrl,
+        email: state.settings.jiraEmail,
+        apiToken: state.settings.jiraApiToken,
+      );
+      final deleteService = DeleteModeService(
+        jiraApi: jiraApi,
+        worklogApi: worklogApi,
+        currentUserAccountId: state.jiraAccountId!,
+      );
+
+      final allJiraWorklogs = await deleteService.fetchWorklogsForPeriod(firstDate, lastDate);
+
+      // Debug: Zeige was geladen wurde
+      int totalWorklogs = 0;
+      for (final entry in allJiraWorklogs.entries) {
+        totalWorklogs += entry.value.length;
+      }
+      setState(() => _log += 'Gefunden: $totalWorklogs Jira-Worklogs an ${allJiraWorklogs.length} Tagen\n');
+
+      // Debug: Zeige Details pro Tag
+      for (final entry in allJiraWorklogs.entries) {
+        final dayLogs = entry.value;
+        if (dayLogs.isNotEmpty) {
+          final earliest = dayLogs.map((w) => w.started).reduce((a, b) => a.isBefore(b) ? a : b);
+          final latest = dayLogs.map((w) => w.end).reduce((a, b) => a.isAfter(b) ? a : b);
+          setState(() => _log += '  ${entry.key}: ${dayLogs.length} Worklogs, ${DateFormat('HH:mm').format(earliest)} - ${DateFormat('HH:mm').format(latest)}\n');
+        }
+      }
+
+      setState(() => _log += 'Vergleiche Zeiten...\n');
+
+      // Vergleich durchführen
+      final comparisonService = TimeComparisonService();
+      final results = comparisonService.compare(
+        timetacRows: state.timetac,
+        jiraWorklogs: allJiraWorklogs,
+        selectedDates: selectedDates,
+        outlierModeOnly: state.settings.timeCheckOutlierModeOnly,
+      );
+
+      setState(() {
+        _busy = false;
+        _log += 'Vergleich abgeschlossen.\n';
+      });
+
+      if (!mounted) return;
+      if (await showComparisonDialog(context, results)) {
+        await _adjustJira(results.where((r) => r.differences.isNotEmpty).toList(), allJiraWorklogs);
+      }
+
+    } catch (e, st) {
+      setState(() {
+        _busy = false;
+        _log += 'Fehler beim Vergleich: $e\n$st\n';
+      });
+      await showMessageDialog(context, 'Vergleich fehlgeschlagen', '$e');
+    }
+  }
+
+  /// Plant die Anpassungen, zeigt sie und wendet sie nach Bestätigung an
+  Future<void> _adjustJira(
+    List<DayComparisonResult> daysWithDifferences, 
+    Map<String, List<JiraWorklog>> jiraWorklogs,
+  ) async {
+    final state = context.read<AppState>();
+    final s = state.settings;
+    
+    final worklogApi = JiraWorklogApi(
+      baseUrl: s.jiraBaseUrl,
+      email: s.jiraEmail,
+      apiToken: s.jiraApiToken,
+    );
+    final adjustmentService = JiraAdjustmentService(worklogApi);
+    
+    // Generiere Anpassungspläne für alle Tage
+    final allPlans = <DayAdjustmentPlan>[];
+    for (final dayResult in daysWithDifferences) {
+      final dayKey = DateFormat('yyyy-MM-dd').format(dayResult.date);
+      final dayJira = jiraWorklogs[dayKey] ?? [];
+      final dayTimetac = state.timetac.where((r) => 
+        r.date.year == dayResult.date.year && 
+        r.date.month == dayResult.date.month && 
+        r.date.day == dayResult.date.day
+      ).toList();
+      
+      final plan = adjustmentService.generatePlan(
+        date: dayResult.date,
+        timetacRows: dayTimetac,
+        jiraWorklogs: dayJira,
+        outlierModeOnly: s.timeCheckOutlierModeOnly,
+      );
+      
+      if (plan.hasChanges) {
+        allPlans.add(plan);
+      }
+    }
+    
+    if (allPlans.isEmpty) {
+      if (!mounted) return;
+      await showMessageDialog(context, 'Keine Anpassungen', 'Es konnten keine konkreten Anpassungen generiert werden.');
+      return;
+    }
+    
+    if (!mounted) return;
+    
+    if (!await showAdjustmentPreview(context, allPlans) || !mounted) return;
+
+    // Anpassungen anwenden
+    setState(() => _busy = true);
+    
+    final allResults = <String>[];
+    for (final plan in allPlans) {
+      final results = await adjustmentService.applyPlan(plan);
+      allResults.addAll(results);
+    }
+    
+    setState(() {
+      _busy = false;
+      _log += '\n=== Jira-Anpassungen ===\n';
+      _log += allResults.join('\n');
+      _log += '\n';
+    });
+    
+    if (!mounted) return;
+    await showMessageDialog(context, 
+      'Anpassungen abgeschlossen',
+      '${allResults.where((r) => r.startsWith('✓')).length} Änderungen erfolgreich angewendet.\n\n'
+      '${allResults.where((r) => r.startsWith('✗')).length} Fehler.',
+    );
+  }
+
+}

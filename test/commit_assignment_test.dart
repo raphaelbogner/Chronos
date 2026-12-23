@@ -37,6 +37,13 @@ void main() {
     expect(assign(workday, []), ['8:0-16:0 null']);
   });
 
+  test('only days without own commits are marked as guessed', () {
+    bool guessed(List<TicketCommit> commits) => assignWorkToCommits(workday, commits).single.fromOtherDay;
+    expect(guessed([commit('OLD-1', at(15, 0, 4))]), isTrue);
+    expect(guessed([commit('A-1', at(7))]), isFalse); // vor Arbeitsbeginn, aber am selben Tag
+    expect(guessed([commit('A-1', at(18))]), isFalse);
+  });
+
   test('commits seconds apart do not create entries below one minute', () {
     final commits = [commit('A-1', at(10)), commit('B-1', at(10, 0, 5, 20)), commit('C-1', at(12))];
     final result = assignWorkToCommits(workday, commits);

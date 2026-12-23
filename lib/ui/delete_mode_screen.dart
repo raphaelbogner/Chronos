@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
-import '../main.dart';
+import '../state/app_state.dart';
 import '../services/delete_mode_service.dart';
 import '../services/jira_worklog_api.dart';
 import '../services/jira_api.dart';

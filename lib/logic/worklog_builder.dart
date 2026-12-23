@@ -29,6 +29,9 @@ class DraftLog {
   /// Ob der Titel ausgewählt oder von Hand geändert wurde
   bool titleDecided;
 
+  /// Warum das Ticket geprüft werden sollte, null = eindeutig oder bestätigt
+  String? question;
+
   DeltaState deltaState;
 
   bool isManuallyModified;
@@ -39,6 +42,7 @@ class DraftLog {
   bool get isDuplicate => deltaState == DeltaState.duplicate;
   bool get isOverlap => deltaState == DeltaState.overlap;
   bool get isNew => deltaState == DeltaState.newEntry;
+  bool get needsCheck => !shouldSkipBooking && (isOverlap || (isNew && (question != null || hasOpenTitleSuggestion)));
   bool get hasOpenTitleSuggestion => titleSuggestions.isNotEmpty && !titleDecided && isNew;
   
   /// Ob dieser Eintrag beim Buchen übersprungen werden soll
@@ -52,6 +56,7 @@ class DraftLog {
     this.originalNote,
     this.titleSuggestions = const [],
     this.titleDecided = false,
+    this.question,
     this.deltaState = DeltaState.newEntry,
     this.isManuallyModified = false,
     this.isPause = false,
@@ -66,13 +71,13 @@ class DraftLog {
         originalNote: originalNote,
         titleSuggestions: titleSuggestions,
         titleDecided: titleDecided,
+        question: question,
         deltaState: deltaState,
         isManuallyModified: isManuallyModified,
         isPause: isPause,
         isDoctorAppointment: isDoctorAppointment,
       );
 }
-
 
 List<WorkWindow> subtractIntervals(WorkWindow base, List<WorkWindow> cutters) {
   var pieces = <WorkWindow>[base];

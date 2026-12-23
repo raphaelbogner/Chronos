@@ -4,7 +4,7 @@ import 'package:provider/provider.dart';
 
 import '../models/models.dart';
 import '../ui/preview_utils.dart';
-import '../main.dart';
+import '../state/app_state.dart';
 
 class PreviewTable extends StatelessWidget {
   const PreviewTable({super.key, required this.days});

@@ -1,11 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:chronos/main.dart';
 import 'package:chronos/models/models.dart';
 import 'package:chronos/services/ics_parser.dart';
+import 'package:chronos/state/app_state.dart';
+import 'package:chronos/ui/home_page.dart';
+import 'package:chronos/widgets/draft_log_tile.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:intl/date_symbol_data_local.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -52,6 +55,8 @@ class _FakeJira {
 
 void main() {
   late _FakeJira jira;
+
+  setUpAll(() => initializeDateFormatting('de_DE'));
 
   /// Lässt echte Netzwerkaufrufe laufen und zeichnet zwischendurch neu.
   Future<void> settle(WidgetTester tester, bool Function() done) async {
@@ -154,6 +159,65 @@ void main() {
     final comments = [for (final w in jira.worklogs['MEET-1']!) jsonEncode(w['comment'])];
     expect(comments.where((c) => c.contains('Analyse A')), hasLength(2));
     expect(comments.where((c) => c.contains('Abstimmung B')), hasLength(1));
+  });
+
+  testWidgets('opening a week calculates it and filters by day', (tester) async {
+    await openAndCalculate(tester, meetings: ['Abstimmung'], titleRules: [
+      TitleReplacementRule(triggerWord: 'Abstimmung', replacements: ['Analyse']),
+    ]);
+    await tester.tap(find.text('KW 19 (ab 04.05.)'));
+    await settle(tester, () => find.textContaining('– 10.05.2026').evaluate().isNotEmpty && find.text('1 prüfen').evaluate().isNotEmpty);
+    expect(find.text('8h 00m offen'), findsOneWidget);
+
+    await tester.tap(find.text('Nur zu prüfende (1)'));
+    await tester.pumpAndSettle();
+    expect(find.byType(DraftLogTile), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Titelvorschlag auswählen'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Original behalten: Meeting – Abstimmung'));
+    await tester.pumpAndSettle();
+    expect(find.text('Nichts mehr zu prüfen.'), findsOneWidget);
+
+    await tester.tap(find.text('Nur zu prüfende (0)'));
+    await book(tester, 'Buchen erfolgreich');
+    expect(find.text('gebucht'), findsOneWidget);
+  });
+
+  testWidgets('settings, day picker and ticket search open and work', (tester) async {
+    await openAndCalculate(tester);
+    final state = Provider.of<AppState>(tester.element(find.byType(HomePage)), listen: false);
+
+    await tester.tap(find.byIcon(Icons.settings));
+    await tester.pumpAndSettle();
+    for (final tab in tester.widgetList<Tab>(find.byType(Tab)).toList()) {
+      await tester.tap(find.byWidget(tab));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+    await tester.tap(find.text('Schließen'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Zeitraum wählen'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Einzeltage'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Alle auswählen'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Übernehmen'));
+    await tester.pumpAndSettle();
+    expect(state.effectiveSelectedDates, {DateTime(2026, 5, 4)});
+
+    await tester.tap(find.text('Berechnen'));
+    await settle(tester, () => find.byType(DraftLogTile).evaluate().isNotEmpty);
+    await tester.tap(find.byTooltip('Ticket ändern').first);
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('Abbrechen')); // während die Suche noch läuft
+    for (var i = 0; i < 15; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump(const Duration(seconds: 2));
+    }
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('nothing is booked when existing worklogs cannot be read', (tester) async {

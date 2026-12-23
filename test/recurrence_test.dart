@@ -1,6 +1,6 @@
 import 'package:chronos/logic/date_utils.dart';
 import 'package:chronos/logic/recurrence_rule.dart';
-import 'package:chronos/main.dart';
+import 'package:chronos/state/app_state.dart';
 import 'package:chronos/services/ics_parser.dart';
 import 'package:flutter/material.dart' show DateTimeRange;
 import 'package:flutter_test/flutter_test.dart';

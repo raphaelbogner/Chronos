@@ -14,6 +14,7 @@ class DraftLogTile extends StatefulWidget {
   final Function(DateTime start, DateTime end) onTimeChanged;
   final VoidCallback onDelete;
   final void Function(String title) onTitleChosen;
+  final VoidCallback onConfirmed;
   final Future<String?> Function() onPickTicket;
   final double? ticketWidth;
 
@@ -29,6 +30,7 @@ class DraftLogTile extends StatefulWidget {
     required this.onTimeChanged,
     required this.onDelete,
     required this.onTitleChosen,
+    required this.onConfirmed,
     required this.onPickTicket,
     this.ticketWidth,
   });
@@ -256,6 +258,12 @@ class _DraftLogTileState extends State<DraftLogTile> {
               ),
             ),
             
+            if (d.question != null && d.isNew)
+              IconButton(
+                tooltip: '${d.question}.\nKlicken, wenn das Ticket stimmt.',
+                icon: const Icon(Icons.help_outline, size: 18, color: Colors.orange),
+                onPressed: widget.onConfirmed,
+              ),
             if (d.titleSuggestions.isNotEmpty)
               PopupMenuButton<String>(
                 tooltip: d.titleDecided ? 'Titel ändern' : 'Titelvorschlag auswählen',

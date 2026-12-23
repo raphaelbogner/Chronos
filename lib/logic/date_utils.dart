@@ -14,3 +14,12 @@ Set<DateTime> calendarDaysInRange(DateTime start, DateTime end) {
     days.add(day);
   }
 }
+
+/// Der Montag der Woche von [day].
+DateTime mondayOf(DateTime day) => DateTime(day.year, day.month, day.day - day.weekday + 1);
+
+/// Kalenderwoche nach ISO 8601: Sie gehört zu dem Jahr, in dem ihr Donnerstag liegt.
+int isoWeekNumber(DateTime day) {
+  final thursday = DateTime.utc(day.year, day.month, day.day - day.weekday + 4);
+  return thursday.difference(DateTime.utc(thursday.year)).inDays ~/ 7 + 1;
+}

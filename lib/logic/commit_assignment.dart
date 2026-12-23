@@ -12,8 +12,9 @@ class TicketCommit {
   final String title;
 }
 
-/// Arbeitszeit samt Ticket. [ticket] ist null, wenn es gar keine Commits gibt.
-typedef AssignedWork = ({DateTime start, DateTime end, String? ticket});
+/// Arbeitszeit samt Ticket. `ticket` ist null, wenn es gar keine Commits gibt.
+/// `fromOtherDay`: am selben Tag gab es keinen Commit, das Ticket ist geraten.
+typedef AssignedWork = ({DateTime start, DateTime end, String? ticket, bool fromOtherDay});
 
 /// Verteilt Arbeitszeit auf die Tickets der Commits.
 ///
@@ -28,8 +29,10 @@ List<AssignedWork> assignWorkToCommits(List<WorkWindow> pieces, List<TicketCommi
   final result = <AssignedWork>[];
 
   for (final piece in pieces) {
+    final dayStart = DateTime(piece.start.year, piece.start.month, piece.start.day);
     final dayEnd = DateTime(piece.start.year, piece.start.month, piece.start.day + 1);
     final laterToday = commits.where((c) => c.at.isAfter(piece.start) && c.at.isBefore(dayEnd)).toList();
+    final fromOtherDay = !commits.any((c) => !c.at.isBefore(dayStart) && c.at.isBefore(dayEnd));
     var start = piece.start;
     var ticket = laterToday.firstOrNull?.ticket ??
         commits.where((c) => !c.at.isAfter(piece.start)).lastOrNull?.ticket ??
@@ -41,12 +44,12 @@ List<AssignedWork> assignWorkToCommits(List<WorkWindow> pieces, List<TicketCommi
       if (piece.end.difference(commit.at) < minimum) break;
       if (next == ticket) continue;
       if (commit.at.difference(start) >= minimum) {
-        result.add((start: start, end: commit.at, ticket: ticket));
+        result.add((start: start, end: commit.at, ticket: ticket, fromOtherDay: fromOtherDay));
         start = commit.at;
       }
       ticket = next;
     }
-    result.add((start: start, end: piece.end, ticket: ticket));
+    result.add((start: start, end: piece.end, ticket: ticket, fromOtherDay: fromOtherDay));
   }
   return result;
 }
